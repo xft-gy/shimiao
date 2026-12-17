@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import audio_index
 import catalog
+import indexing
 import math
 import os
 import re
@@ -123,17 +124,33 @@ class _Collection:
         for row in rows:
             item = _item(row)
             key = item["id"]
-            if (
-                key not in self.items
-                and item["kind"] == "video"
-                and not item.get("times")
-            ):
-                track, reason = audio_index.select(row, item["duration"])
-                if track is not None and self.audio is not None:
-                    self.audio[key] = track
-                if reason:
+            previous = self.items.get(key)
+            if previous:
+                if previous["kind"] != item["kind"]:
+                    raise SyncError(_INCOMPLETE)
+                for name in ("chapters", "times", "indexSource"):
+                    if item.get(name) and not previous.get(name):
+                        previous[name] = item[name]
+                item = previous
+            if item["kind"] == "video":
+                track, reason = audio_index.select(
+                    row,
+                    item["duration"],
+                    combined=getattr(self.audio, "combined", False),
+                )
+                if item.get("times"):
+                    if self.audio is not None:
+                        self.audio.pop(key, None)
+                    item.pop("indexStatus", None)
+                elif track is None:
+                    if self.audio is not None:
+                        self.audio.pop(key, None)
                     item["indexStatus"] = reason
-                elif self.audio is None:
+                elif self.audio is not None:
+                    # A later page cannot reinstate a track vetoed earlier in this batch.
+                    if not previous or key in self.audio:
+                        self.audio[key] = track
+                elif not previous:
                     item["indexStatus"] = "下次同步时可选本机听写"
             self.items.setdefault(key, item)
             if len(self.items) > _LIMIT:
@@ -279,7 +296,11 @@ def fetch(
     except ImportError:
         raise SyncError("请先安装可选依赖 playwright 及其 Chromium 浏览器。") from None
     # Do not publish a partial queue if a login or pagination fails.
-    staged = {} if audio is not None else None
+    staged = (
+        indexing.Tracks(getattr(audio, "combined", False))
+        if audio is not None
+        else None
+    )
     try:
         if context is None:
             with sync_playwright() as playwright:

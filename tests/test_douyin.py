@@ -117,6 +117,25 @@ class CollectionTests(unittest.TestCase):
             with self.subTest(body=body), self.assertRaises(douyin.SyncError):
                 douyin._Collection().add(body, "0")
 
+    def test_duplicate_cannot_undo_restriction_or_ignore_captions(self):
+        track = object()
+        for first, second in ((True, False), (False, True), (True, True)):
+            audio = {}
+            c = douyin._Collection(audio)
+            with patch("audio_index.select") as select:
+                select.return_value = (track, "") if first else (None, "restricted")
+                c.add(batch([row()], 1), "0")
+                select.return_value = (track, "") if second else (None, "restricted")
+                c.add(batch([row(), row(2)], 1, 20), "10")
+                self.assertEqual("10000001" in audio, first and second)
+                sub = {
+                    "subtitle_vtt": "WEBVTT\n\n00:00:00.000 --> 00:00:02.000\n测试\n"
+                }
+                c.add(batch([row(video=sub), row(3)]), "20")
+                self.assertNotIn("10000001", audio)
+                self.assertEqual(c.items["10000001"]["times"][0]["text"], "测试")
+                self.assertNotIn("indexStatus", c.items["10000001"])
+
     def test_final_null_list_only_after_items(self):
         for terminal in (None, []):
             c = douyin._Collection()

@@ -262,7 +262,9 @@ def normalize(raw):
         duration=number(raw.get("duration")),
         times=times,
         chapters=valid_times(raw.get("chapters")),
-        indexSource=source if times and source in ("audio", "captions") else "",
+        indexSource=source
+        if times and source in ("audio", "captions", "combined", "local", "library")
+        else "",
         indexStatus=_index_text(raw.get("indexStatus"), 120),
     )
 
@@ -335,9 +337,7 @@ def merge(shelf, content, folders=(), online=False):
             "chapters",
         ):
             if old.get(field) and (
-                not incoming.get(field)
-                or field == "transcript"
-                or not online
+                not incoming.get(field) or field == "transcript" or not online
             ):
                 combined[field] = old[field]
         # 时间字幕与来源必须成对保留。旧版手动关联字幕没有来源字段。

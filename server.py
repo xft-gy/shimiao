@@ -24,6 +24,7 @@ import browser_session
 import catalog
 import douyin
 import timing
+import indexing
 from catalog import DEMO_ID, check, parse_sub, text
 
 HERE = Path(__file__).resolve().parent
@@ -39,6 +40,8 @@ DB = DATA / "shelf.json"
 FF = shutil.which("ffmpeg")
 player_status = dict(busy=False, label="", error=False, rev=0, actual=None)
 job_thread = None
+local_ready = set()
+scheduler_exit = threading.Event()
 job = {
     "reading": False,
     "busy": False,
@@ -108,7 +111,14 @@ def init():
             at="",
             demo=False,
         )
+    matches = indexing.match(shelf["items"], movie_for, lambda: False)
+    _ready(matches)
     refresh()
+
+
+def _ready(matches):
+    local_ready.clear()
+    local_ready.update(k for k, a in matches.items() if a.times or a.path)
 
 
 def commit(updated):
@@ -181,7 +191,10 @@ def refresh():
         at=shelf["at"],
         count=len(online),
         status="end" if shelf["at"] else "",
+        coverage=indexing.coverage(chosen, local_ready),
+        auto=indexing.options(shelf),
         features=dict(
+            localSources=bool(indexing.roots()),
             sync=importlib.util.find_spec("playwright") is not None,
             asr=timing.available(),
             thumb=bool(FF),
@@ -241,7 +254,7 @@ def open_original(key, a, b):
     return {"ok": True}
 
 
-def _save_audio(key, times, note):
+def _save_audio(key, times, note, source="audio"):
     with lock:
         if stop.is_set():
             raise InterruptedError
@@ -251,7 +264,7 @@ def _save_audio(key, times, note):
         updated = {**shelf, "items": shelf["items"].copy()}
         row = dict(updated["items"][key], indexStatus=note)
         if times:
-            row.update(times=times, indexSource="audio")
+            row.update(times=times, indexSource=source)
         updated["items"][key] = row
         commit(updated)
         job["rev"] += 1
@@ -274,7 +287,18 @@ def _listen(queue):
 
         tick(0)
         try:
-            times = audio_index.process(track, tick, stop.is_set)
+            if isinstance(track, Path):
+                if track.is_symlink() or not track.is_file():
+                    raise audio_index.Skip
+                source = "local"
+                times = timing.transcribe(track, tick, stop=stop.is_set)
+                duration = shelf["items"][key]["duration"]
+                if duration and times and times[-1]["end"] > duration + 2:
+                    _save_audio(key, [], "本机资料与作品时长不符，请核对后重试")
+                    continue
+            else:
+                source = "combined" if track.combined else "audio"
+                times = audio_index.process(track, tick, stop.is_set)
         except InterruptedError:
             raise
         except audio_index.Pause:
@@ -290,51 +314,103 @@ def _listen(queue):
                 )
             continue
         failures = 0
-        _save_audio(key, times, "" if times else "未识别到有效中文语音")
+        _save_audio(key, times, "" if times else "未识别到有效中文语音", source)
         saved += bool(times)
     tail = "，其余没有可识别语音或暂不可用" if saved < total else ""
     return f"听写完成 {saved}/{total} 条{tail}。", False
 
 
-def _sync(listen):
-    tracks = {} if listen else None
-    live = browser_session.sync(
-        DATA, lambda n: report(label=f"已读取 {n} 条收藏"), stop.is_set, audio=tracks
-    )
-    check(live.get("status") == "end" and live.get("items"), "清单不完整")
-    rows = [catalog.normalize(x) for x in live["items"]]
+def _sync(listen, *, combined=False, budget_mb=1000, local_only=False):
+    tracks = indexing.Tracks(combined) if listen and not local_only else None
+    if not local_only:
+        live = browser_session.sync(
+            DATA,
+            lambda n: report(label=f"已读取 {n} 条收藏"),
+            stop.is_set,
+            audio=tracks,
+        )
+        check(live.get("status") == "end" and live.get("items"), "清单不完整")
+        rows = [catalog.normalize(x) for x in live["items"]]
+        incoming = {x["id"]: x for x in rows}
+    else:
+        incoming = dict(shelf["items"])
+    matches = indexing.match(incoming, movie_for, stop.is_set)
     with lock:
         if stop.is_set():
             raise InterruptedError
         update = copy.deepcopy(shelf)
-        catalog.merge(update, {x["id"]: (x, {}) for x in rows}, online=True)
-        update.update(synced=[x["id"] for x in rows], at=live["at"])
-        queue = {}
-        for x in rows:
-            key = x["id"]
-            d = update["items"][key]
-            if d.get("times"):
-                d["indexStatus"] = ""
-            elif tracks and key in tracks:
-                d["indexStatus"] = "等待听写，未完成时可再次同步"
-                queue[key] = tracks[key]
-            else:
-                d["indexStatus"] = x.get("indexStatus", "")
+        if not local_only:
+            catalog.merge(
+                update, {k: (x, {}) for k, x in incoming.items()}, online=True
+            )
+            update.update(synced=list(incoming), at=live["at"])
+            for k, x in incoming.items():
+                if not update["items"][k]["times"]:
+                    update["items"][k]["indexStatus"] = x.get("indexStatus", "")
+        _ready(matches)
+        queue, imported, deferred = indexing.plan(
+            update, incoming, matches, tracks or {}, listen, budget_mb * 1_000_000
+        )
+        if stop.is_set():
+            raise InterruptedError
         commit(update)
         job.update(reading=False, rev=job["rev"] + 1)
-    count = sum(bool(x["chapters"]) for x in rows)
-    subtitle_count = sum(bool(x["times"]) for x in rows)
-    msg = f"已同步 {len(rows)} 条 · {count} 条带章节 · {subtitle_count} 条自带时间字幕"
+    if local_only:
+        msg = f"已匹配 {len(matches)} 条本机资料"
+    else:
+        count = sum(bool(x["chapters"]) for x in rows)
+        subtitle_count = sum(bool(x["times"]) for x in rows)
+        msg = f"已同步 {len(rows)} 条 · {count} 条带章节 · {subtitle_count} 条自带时间字幕"
+    if imported:
+        msg += f" · 复用 {imported} 条本机字幕"
+    if deferred:
+        msg += f" · {deferred} 条超出本次流量预算"
     if not queue:
-        return msg + (" · 无新增可处理音轨" if listen else ""), False
-    note, error = _listen(queue)
-    return msg + " · " + note, error
+        return msg + (" · 无新增可听写作品" if listen else ""), False
+    # Authorization failures stop further network requests, not other local work.
+    remote = {k: v for k, v in queue.items() if not isinstance(v, Path)}
+    local = {k: v for k, v in queue.items() if isinstance(v, Path)}
+    error = False
+    for label, batch in (("联网", remote), ("本机", local)):
+        if batch:
+            note, bad = _listen(batch)
+            msg += " · " + label + note
+            error |= bad
+    return msg, error
+
+
+def configure(req):
+    check(
+        not job["busy"] and not player_status["busy"], "请先等当前任务结束或停止任务。"
+    )
+    preferences = indexing.settings(req, view["features"])
+    commit(dict(shelf, auto=preferences))
+    if preferences["enabled"]:
+        launch("auto", [])
+    return {"ok": True}
+
+
+def schedule_once():
+    with lock:
+        if (
+            not job["busy"]
+            and not player_status["busy"]
+            and not scheduler_exit.is_set()
+            and indexing.due(indexing.options(shelf))
+        ):
+            launch("auto", [])
+
+
+def _schedule():
+    while not scheduler_exit.wait(30):
+        schedule_once()
 
 
 def launch(mode, items):
     global job_thread
     check(not job["busy"], "已有任务运行中，请等它结束")
-    syncing = mode in ("sync", "sync_audio")
+    syncing = mode in ("sync", "sync_audio", "auto")
+    prefs = indexing.options(shelf)
     if syncing:
         check(not player_status["busy"], "请等原视频定位完成。")
     if mode in ("asr", "sync_audio"):
@@ -349,7 +425,23 @@ def launch(mode, items):
     stop.clear()
 
     def run():
+        failed = True
         try:
+            if mode == "auto":
+                speech = prefs["speech"]
+                if speech and not timing.available():
+                    raise douyin.SyncError(
+                        "本机听写模型不可用，自动索引已暂停，请检查模型设置。"
+                    )
+                msg, failed = _sync(
+                    speech, combined=prefs["combined"], budget_mb=prefs["budgetMB"]
+                )
+                report(label=msg, error=failed)
+                return
+            if mode == "local_index":
+                msg, error = _sync(timing.available(), local_only=True)
+                report(label=msg, error=error)
+                return
             if syncing:
                 msg, error = _sync(mode == "sync_audio")
                 report(label=msg, error=error)
@@ -397,7 +489,22 @@ def launch(mode, items):
                 info = "无法读取本机资料，请检查文件和目录权限。"
             report(label=info, error=True)
         finally:
-            report(busy=False, reading=False, rev=job["rev"] + 1)
+            with lock:
+                if mode == "auto":
+                    try:
+                        auto = indexing.finished(prefs, failed or stop.is_set())
+                        commit(dict(shelf, auto=auto))
+                    except OSError:
+                        shelf["auto"] = dict(prefs, paused=True)
+                        refresh()
+                        report(label="无法保存计划，自动索引已暂停。", error=True)
+                if stop.is_set():
+                    report(
+                        label="本次索引已停止，保留已完成部分。"
+                        + (" 自动计划已暂停。" if mode == "auto" else ""),
+                        error=True,
+                    )
+                report(busy=False, reading=False, rev=job["rev"] + 1)
 
     job_thread = threading.Thread(target=run, daemon=True)
     job_thread.start()
@@ -413,6 +520,15 @@ def edit(req):
     )
     if action == "cancel":
         stop.set()
+        return {"ok": True}
+    if action == "configure":
+        return configure(req)
+    if action == "retry_auto":
+        check(indexing.options(shelf)["enabled"], "请先开启自动索引")
+        launch("auto", [])
+        return {"ok": True}
+    if action == "local_index":
+        launch("local_index", [])
         return {"ok": True}
     if action == "seek":
         check(len(ids) == 1)
@@ -810,6 +926,13 @@ def serve(open_browser):
         ) from None
     with srv:
         print("拾秒已启动", URL, "· 在本窗口按 Control + C 退出", flush=True)
+        scheduler_exit.clear()
+        schedule_once()
+        if not job["busy"] and os.environ.get("SHIMIAO_LOCAL_AUTO") == "1":
+            with lock:
+                launch("local_index", [])
+        timer = threading.Thread(target=_schedule, daemon=True, name="index-timer")
+        timer.start()
         if open_browser:
             webbrowser.open(URL)
         try:
@@ -817,6 +940,8 @@ def serve(open_browser):
         except KeyboardInterrupt:
             pass
         finally:
+            scheduler_exit.set()
+            timer.join()
             stop.set()
             browser_session.shutdown()
             if job_thread is not None:

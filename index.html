@@ -34,16 +34,34 @@
       <h1 id="heading">全部记录</h1>
       <span id="badge"></span>
       <div class="grow"></div>
-      <button id="sync">同步抖音</button>
-      <button class="prime" id="add">＋ 添加收藏</button>
+      <div class="headerButtons">
+        <button id="auto" aria-haspopup="dialog" disabled>自动索引<span id="autoFlag" hidden>已开</span></button>
+        <button id="sync">同步抖音</button>
+        <button class="prime" id="add">＋ 添加收藏</button>
+      </div>
     </header>
     <div id="notice"></div>
-    <div id="run" role="status" hidden></div>
+    <details id="coverage" hidden>
+      <summary>
+        <span>同步视频 <b id="covVideos"></b> 条</span>
+        <span class="ready"><b id="covTimed"></b> 条可搜台词并定位</span>
+        <span class="breakdown">仅章节 <b id="covChapters"></b>　仅文字 <b id="covPlain"></b>　仅清单 <b id="covMetadata"></b></span>
+      </summary>
+      <p>只统计最近同步的抖音视频，包含已归档作品，不受下方搜索和筛选影响。每条只计一次，优先计入时间字幕，其次是章节、纯文字和清单。</p>
+      <p>章节可定位到主题，未必包含原话。纯文字可搜索，缺少播放时间。</p>
+      <p id="covLocal"></p>
+    </details>
+    <div id="run" hidden>
+      <span id="runLabel" role="status"></span><div class="grow"></div>
+      <button id="retryAuto" hidden>重试自动索引</button>
+      <button id="stop" hidden>停止</button>
+      <button id="dismiss" hidden>知道了</button>
+    </div>
 
     <section id="start" hidden>
       <div>
         <h2>从第一条收藏开始</h2>
-        <p>粘贴抖音链接、导入 CSV 或 JSON，或点「同步抖音」。<br>有章节或时间字幕的作品，可从搜索结果跳回抖音网页。<br>自动定位需安装浏览器组件，无需本机视频。</p>
+        <p>粘贴链接或导入清单，也可以直接同步抖音收藏。<br>想让拾秒以后自动更新，点「自动索引」设置一次即可。</p>
         <div class="row">
           <button id="paste" class="prime">粘贴链接</button>
           <button id="import">导入清单</button>

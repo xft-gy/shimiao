@@ -7,12 +7,21 @@ import json
 import os
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from typing import Callable
 
 
+def model_path():
+    # Isolated worker (-I) receives the verified model path as argv[1].
+    # Only the parent needs to load project modules.
+    from setup_index import model_path as default_model
+
+    return default_model()
+
+
 def available():
-    model = os.environ.get("SHIMIAO_MODEL")
+    model = model_path()
     return bool(
         model
         and all(
@@ -27,12 +36,18 @@ def available():
 
 
 def transcribe(
-    path: Path, progress: Callable[[int], None], *, audio_only=False
+    path: Path,
+    progress: Callable[[int], None],
+    *,
+    audio_only=False,
+    combined=False,
+    expected_duration=None,
+    stop=None,
 ) -> list[dict]:
     """Run local recognition in an isolated subprocess; never download weights."""
     if not available():
         raise RuntimeError("请先指定本地模型并安装转写依赖")
-    model = Path(os.environ["SHIMIAO_MODEL"]).expanduser().resolve()
+    model = model_path().resolve()
     python = sys.executable
     env = dict(
         os.environ,
@@ -45,8 +60,15 @@ def transcribe(
     )
     # 子进程隔离依赖和线程设置，结束时释放模型，不在库中写入 pyc。
     args = [str(python), "-IBu", str(Path(__file__).resolve()), str(model), str(path)]
-    if audio_only:
-        args.append("audio")
+    if audio_only or combined:
+        args.extend(
+            [
+                "combined" if combined else "audio",
+                str(expected_duration if expected_duration is not None else 3600),
+            ]
+        )
+    if stop and stop():
+        raise InterruptedError
     progress(0)
     rows = []
     with subprocess.Popen(
@@ -58,6 +80,19 @@ def transcribe(
         encoding="utf-8",
         errors="replace",
     ) as proc:
+        # A long decode or silent section may produce no progress events.
+        done = threading.Event()
+
+        def cancel():
+            while not done.wait(0.25):
+                if stop():
+                    if proc.poll() is None:
+                        proc.terminate()
+                    return
+
+        watcher = threading.Thread(target=cancel, daemon=True) if stop else None
+        if watcher:
+            watcher.start()
         try:
             for line in proc.stdout:
                 if not line.startswith("timing "):
@@ -69,16 +104,22 @@ def transcribe(
                     raise RuntimeError(event["error"])
                 else:
                     rows.append(event)
-            if proc.wait():
+            code = proc.wait()
+            if stop and stop():
+                raise InterruptedError
+            if code:
                 raise RuntimeError("本地转写进程意外中断。")
         finally:
+            done.set()
+            if watcher:
+                watcher.join()
             if proc.poll() is None:
                 proc.terminate()
     progress(100)
     return rows
 
 
-def _audio(path: Path):
+def _audio(path: Path, mode="", expected_duration=3600):
     import av
     import numpy as np
 
@@ -87,9 +128,17 @@ def _audio(path: Path):
         path.open("rb") as source,
         av.open(source, options={"protocol_whitelist": "none"}) as media,
     ):
-        speech = sys.argv[3:] == ["audio"]
-        if speech and (media.streams.video or not media.streams.audio):
-            raise ValueError("仅支持独立音轨")
+        if mode:
+            if mode not in ("audio", "combined") or not 0 < expected_duration <= 3600:
+                raise ValueError("音轨时长超出范围")
+            if not media.streams.audio or bool(media.streams.video) != (
+                mode == "combined"
+            ):
+                raise ValueError("媒体轨道类型不匹配")
+            if media.duration and media.duration / av.time_base > min(
+                3600, expected_duration + 1
+            ):
+                raise ValueError("媒体时长超出范围")
         if not media.streams.audio:
             return None, 0.0, 0.0
         stream = media.streams.audio[0]
@@ -97,15 +146,22 @@ def _audio(path: Path):
         resampler = av.AudioResampler(format="s16", layout="mono", rate=16000)
         pcm = bytearray()
         offset = 0.0
+
+        def append(sample):
+            if mode and offset + (len(pcm) // 2 + sample.samples) / 16000 > min(
+                3600, expected_duration + 1
+            ):
+                raise ValueError("音轨时长超出范围")
+            pcm.extend(sample.to_ndarray().tobytes())
+
+        # 只选择音频流解码，不解码画面。记录音轨相对容器的实际起始偏移。
         for i, frame in enumerate(media.decode(stream)):
             if i == 0 and frame.time is not None:
                 offset = max(0.0, frame.time - (media.start_time or 0) / av.time_base)
-            if speech and len(pcm) > 16000 * 2 * 3601:
-                raise ValueError("音轨时长超出范围")
             for sample in resampler.resample(frame):
-                pcm.extend(sample.to_ndarray().tobytes())
+                append(sample)
         for sample in resampler.resample(None):
-            pcm.extend(sample.to_ndarray().tobytes())
+            append(sample)
         samples = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768
         duration = offset + samples.size / 16000
         if media.duration:
@@ -122,7 +178,9 @@ def _worker(model: Path, path: Path):
     from faster_whisper import WhisperModel
 
     _emit(2)
-    samples, offset, duration = _audio(path)
+    mode = sys.argv[3] if len(sys.argv) > 3 else ""
+    expected = float(sys.argv[4]) if len(sys.argv) > 4 else 3600
+    samples, offset, duration = _audio(path, mode, expected)
     if samples is None or not samples.size or not samples.any():
         return
     _emit(5)

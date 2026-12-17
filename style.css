@@ -45,12 +45,25 @@ aside .hint { color: #94b3ac; padding: 10px }
 main { margin-left: var(--side); width: min(calc(100% - var(--side)),1400px); padding: 40px clamp(22px,4vw,68px) 86px }
 
 header,.bar,.row,#actions,#query,#fields,#run { display: flex; gap: 10px; align-items: center }
+.headerButtons { display: flex; align-items: center; gap: 9px; flex-shrink: 0 }
+#autoFlag { background: #dceee6; color: #065947; padding: 2px 5px; font-size: 11px; border-radius: 5px; margin-left: 6px }
+#autoFlag.paused { background: #fff1c9; color: #745200 }
 header h1 { font-size: 28px; margin: 0; letter-spacing: -.04em; overflow-wrap: anywhere; line-height: 1.4 }
 #badge { padding: 2px 9px; background: #e8eee8; color: #39524c; border-radius: 20px; font-size: 13px; font-weight: 600 }
 
 .grow { flex: 1 }
 #notice { color: var(--mut); margin: 8px 0 22px; font-size: 13px }
-#run { background: #f9e9bc; border-radius: 8px; padding: 10px 14px; margin: 8px 0 15px }
+#run { flex-wrap: wrap; background: #f9e9bc; border-radius: 8px; padding: 10px 14px; margin: 8px 0 15px }
+#runLabel { flex: 1 1 240px }
+#run .grow { flex: 0 }
+#coverage { padding: 12px 17px; margin: -6px 0 16px; border: 1px solid #d6e5de; border-radius: 12px; background: #edf5f0; color: #37574f; font-size: 14px }
+#coverage summary { font-weight: 500; line-height: 1.85 }
+#coverage span { display: inline-block }
+#coverage .ready { color: #065b4e; font-weight: 650; margin: 0 13px }
+#coverage .breakdown { font-size: 13px }
+#coverage b { font-variant-numeric: tabular-nums }
+#coverage p { margin: 8px 0 0; font-size: 13px; line-height: 1.7 }
+#coverage p:first-of-type { padding-top: 10px; border-top: 1px solid #d6e5de }
 
 #hero { background: white; border-radius: 16px; box-shadow: 0 4px 20px #22374205; border: 1px solid #d8ded7; overflow: hidden }
 
@@ -200,6 +213,22 @@ mark { color: #694509; background: #ffe5a4; border-radius: 3px; padding: 0 1px }
 .audioOption details { padding: 0; background: none; color: var(--green) }
 .audioOption p.hint { margin: 5px 0 }
 .audioOption > :last-child { margin-bottom: 0 }
+#form:has(#autoPlan) { width: min(540px, 94%) }
+#autoPlan p.hint { margin: 6px 0 }
+#autoPlan details { margin: 10px 0 0; padding: 0; color: var(--green); background: none }
+#autoPlan summary { font-size: 13px; font-weight: 550 }
+#autoPlan .audioOption { margin: 15px 0; padding: 14px 16px }
+#autoPlan .audioOption label { font-size: 14px; margin: 0 0 5px }
+#autoPlan .mainSwitch { display: flex; align-items: flex-start; gap: 9px; font-size: 16px; color: var(--ink); margin: 0 0 9px; font-weight: 600 }
+#autoPlan [type=checkbox] { width: 17px; height: 17px; accent-color: var(--green); margin: 3px 0 0; flex-shrink: 0 }
+#autoPlan label:has([disabled]) { color: var(--mut) }
+#autoPlan #onlineMedia { margin-top: 12px; padding-top: 12px; border-top: 1px solid #d8e7de }
+#autoPlan .audioOption .budgetLine { align-items: center; flex-wrap: wrap; color: var(--mut); font-size: 13px; font-weight: 500; gap: 7px }
+#autoPlan #budgetMB { width: 94px; height: auto; padding: 5px 8px; border-radius: 6px; margin: 0; background: white }
+#planTimes { color: var(--green); font-size: 13px; margin: 8px 0 }
+#planTimes:empty { display: none }
+#planJob { padding: 8px 10px; border-radius: 8px; background: #fff1c9 }
+#localIndex { color: var(--green); border-color: #bdd4cb; font-weight: 600; margin-top: 5px }
 #player {
   position: fixed;
   right: 22px;
@@ -234,6 +263,11 @@ mark { color: #694509; background: #ffe5a4; border-radius: 3px; padding: 0 1px }
 
 @media (max-width: 665px) {
   header, .bar { flex-wrap: wrap; gap: 7px }
+  .headerButtons { gap: 6px; max-width: 100%; flex-wrap: wrap }
+  #coverage { padding: 10px 12px; font-size: 13px }
+  #coverage .ready { margin: 0 0 0 5px }
+  #coverage .breakdown { display: block; margin-left: 16px; font-size: 12px }
+  #autoPlan .audioOption { padding: 13px }
   header h1 { font-size: 22px }
   header button { padding: 7px 9px; font-size: 13px }
   #badge { font-size: 12px; padding: 2px 6px }
@@ -273,7 +307,8 @@ mark { color: #694509; background: #ffe5a4; border-radius: 3px; padding: 0 1px }
 }
 
 @media (max-width: 406px) {
-  body:has(#library:not([hidden])) header .grow { flex-basis: 100%; height: 0 }
+  .headerButtons button { padding: 7px }
+  .headerButtons #autoFlag { margin-left: 3px; padding: 2px 3px }
   #fields button { font-size: 12px; padding: 5px 4px }
   .bar select,.bar button { padding: 6px }
   #form .foot button { font-size: 13px; padding: 8px 10px }
