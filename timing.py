@@ -26,7 +26,9 @@ def available():
     )
 
 
-def transcribe(path: Path, progress: Callable[[int], None]) -> list[dict]:
+def transcribe(
+    path: Path, progress: Callable[[int], None], *, audio_only=False
+) -> list[dict]:
     """Run local recognition in an isolated subprocess; never download weights."""
     if not available():
         raise RuntimeError("请先指定本地模型并安装转写依赖")
@@ -43,6 +45,8 @@ def transcribe(path: Path, progress: Callable[[int], None]) -> list[dict]:
     )
     # 子进程隔离依赖和线程设置，结束时释放模型，不在库中写入 pyc。
     args = [str(python), "-IBu", str(Path(__file__).resolve()), str(model), str(path)]
+    if audio_only:
+        args.append("audio")
     progress(0)
     rows = []
     with subprocess.Popen(
@@ -83,6 +87,9 @@ def _audio(path: Path):
         path.open("rb") as source,
         av.open(source, options={"protocol_whitelist": "none"}) as media,
     ):
+        speech = sys.argv[3:] == ["audio"]
+        if speech and (media.streams.video or not media.streams.audio):
+            raise ValueError("仅支持独立音轨")
         if not media.streams.audio:
             return None, 0.0, 0.0
         stream = media.streams.audio[0]
@@ -93,6 +100,8 @@ def _audio(path: Path):
         for i, frame in enumerate(media.decode(stream)):
             if i == 0 and frame.time is not None:
                 offset = max(0.0, frame.time - (media.start_time or 0) / av.time_base)
+            if speech and len(pcm) > 16000 * 2 * 3601:
+                raise ValueError("音轨时长超出范围")
             for sample in resampler.resample(frame):
                 pcm.extend(sample.to_ndarray().tobytes())
         for sample in resampler.resample(None):

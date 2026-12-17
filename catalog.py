@@ -89,18 +89,114 @@ def parse_sub(data):
     return sorted(rows, key=lambda x: x["start"])
 
 
-def valid_times(rows):
+def _index_text(value, size=1500):
+    if not isinstance(value, str):
+        return ""
+    # 网页字幕和章节只取可读文字，丢弃播放地址、查询参数等。
+    return text(re.sub(r"(?i)(?:[a-z]{1,12}:)?//\S+", "", value), size)
+
+
+def _seconds(value, divisor=1):
+    """无效时间与合法的 0 秒分开处理，避免将缺失时间的文字定位到片头。"""
+    if type(value) not in (str, int, float):
+        return None
+    try:
+        n = float(value) / divisor
+    except (ValueError, OverflowError):
+        return None
+    return n if 0 <= n <= 1e8 else None
+
+
+def valid_times(rows, *, native=False, duration=0):
     if not isinstance(rows, list):
         return []
     result = []
     for row in rows:
         if not isinstance(row, dict):
             continue
-        a, b = number(row.get("start")), number(row.get("end"))
-        body = text(row.get("text"), 1500)
+        if native and "start_ms" in row:
+            a = _seconds(row["start_ms"], 1000)
+            b = _seconds(row.get("end_ms"), 1000)
+        else:
+            a = _seconds(row.get("start"))
+            b = _seconds(row.get("end"))
+        if a is None or b is None:
+            continue
+        if duration:
+            b = min(b, duration)
+        body = _index_text(row.get("text"))
         if b > a and body:
             result.append(dict(start=a, end=b, text=body))
     return sorted(result, key=lambda entry: entry["start"])
+
+
+def _chapters(raw, duration):
+    info = raw.get("recommend_chapter_info")
+    recommended = info.get("recommend_chapter_list") if isinstance(info, dict) else None
+    entries = {}
+    for rows in (raw.get("chapter_list"), recommended):
+        if not isinstance(rows, list):
+            continue
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            start = _seconds(row.get("timestamp"), 1000)
+            if start is None or (duration and start >= duration):
+                continue
+            fields = [_index_text(row.get(k)) for k in ("desc", "detail")]
+            label = " · ".join(dict.fromkeys(filter(None, fields)))[:1500]
+            if label:
+                entries.setdefault(start, label)
+
+    starts = sorted(entries)
+    result = []
+    for i, start in enumerate(starts):
+        # 末章缺少视频时长时，只给出一个短预览范围。
+        end = starts[i + 1] if i + 1 < len(starts) else duration or start + 15
+        result.append(dict(start=start, end=end, text=entries[start]))
+    return result
+
+
+def _captions(video, duration):
+    """选择第一条含有效逐句时间的内嵌字幕轨，不读取外链，也不混合多语轨。"""
+    if not isinstance(video, dict):
+        return []
+    tracks = video.get("subtitle_infos")
+    if not isinstance(tracks, list):
+        tracks = []
+    for track in [*tracks, {"vtt": video.get("subtitle_vtt")}]:
+        if not isinstance(track, dict):
+            continue
+        cues = valid_times(track.get("cues"), native=True, duration=duration)
+        if cues:
+            return cues
+        for key in ("vtt", "inline_vtt", "content"):
+            content = track.get(key)
+            if not isinstance(content, str) or len(content) > 8_000_000:
+                continue
+            content = content.lstrip("\ufeff \r\n\t")
+            if not content.startswith("WEBVTT") or "-->" not in content:
+                continue
+            try:
+                cues = valid_times(parse_sub(content.encode("utf8")), duration=duration)
+            except ValueError:
+                continue
+            if cues:
+                return cues
+    return []
+
+
+def web_text(raw: dict, duration: float) -> dict:
+    """只解析视频响应自带的章节和时间字幕。普通发布文案不参与。"""
+    duration = number(duration)
+    result = {}
+    chapters = _chapters(raw, duration)
+    if chapters:
+        result["chapters"] = chapters
+    times = _captions(raw.get("video"), duration)
+    if times:
+        result.update(times=times, indexSource="captions")
+    return result
 
 
 def label_data(meta):
@@ -152,6 +248,8 @@ def normalize(raw):
         key = match[2]
     check(DIGITS.fullmatch(key), "需要有效的作品 ID 或完整抖音作品链接")
     check(not kind or kind in KINDS, "kind 请填 video、image 或 article")
+    times = valid_times(raw.get("times"))
+    source = raw.get("indexSource")
     return dict(
         id=key,
         kind=kind,
@@ -162,7 +260,10 @@ def normalize(raw):
         transcript=text(raw.get("transcript") or raw.get("正文"), 2_000_000),
         category=text(raw.get("category") or raw.get("主分类"), 120),
         duration=number(raw.get("duration")),
-        times=valid_times(raw.get("times")),
+        times=times,
+        chapters=valid_times(raw.get("chapters")),
+        indexSource=source if times and source in ("audio", "captions") else "",
+        indexStatus=_index_text(raw.get("indexStatus"), 120),
     )
 
 
@@ -202,7 +303,11 @@ def unpack(value):
         meta = label_data(raw.get("meta", raw))
         if item["id"] in items:
             previous, labels = items[item["id"]]
-            item = {k: v or previous.get(k, v) for k, v in item.items()}
+            if not item["times"]:
+                item["indexSource"] = previous["indexSource"]
+            for k in item:
+                if k != "indexSource" and not item[k]:
+                    item[k] = previous[k]
             if not any(meta.values()):
                 meta = labels
         items[item["id"]] = (item, meta)
@@ -221,13 +326,27 @@ def merge(shelf, content, folders=(), online=False):
         combined = {**old, **incoming}
         # An ID alone doesn't tell us the type. Prefer a supplied work URL.
         combined["kind"] = incoming.get("kind") or old.get("kind") or "video"
-        for field in ("title", "author", "category", "transcript", "duration", "times"):
+        for field in (
+            "title",
+            "author",
+            "category",
+            "transcript",
+            "duration",
+            "chapters",
+        ):
             if old.get(field) and (
                 not incoming.get(field)
-                or field in ("times", "transcript")
+                or field == "transcript"
                 or not online
             ):
                 combined[field] = old[field]
+        # 时间字幕与来源必须成对保留。旧版手动关联字幕没有来源字段。
+        if old.get("times"):
+            combined["times"] = old["times"]
+            combined["indexSource"] = old.get("indexSource", "")
+            combined["indexStatus"] = old.get("indexStatus", "")
+        elif not incoming.get("times") and old.get("indexStatus"):
+            combined["indexStatus"] = old["indexStatus"]
         combined["imported"] = bool(old.get("imported") or not online)
         entries[key] = combined
         if any(meta.values()) and key not in state["by"]:
@@ -238,12 +357,17 @@ def merge(shelf, content, folders=(), online=False):
 
 
 def export(shelf):
+    """导出可移植的字段，跳过旧数据中可能残留的媒体信息。"""
     state = shelf["state"]
     return dict(
         format="shimiao-1",
         folders=state["folders"],
         items=[
-            {**item, "meta": state["by"].get(key, {})}
+            {
+                **normalize(item),
+                "imported": bool(item.get("imported")),
+                "meta": state["by"].get(key, {}),
+            }
             for key, item in shelf["items"].items()
         ],
     )

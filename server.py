@@ -19,6 +19,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import audio_index
+import browser_session
 import catalog
 import douyin
 import timing
@@ -35,7 +37,16 @@ HOST = "127.0.0.1:" + str(PORT)
 URL = "http://" + HOST
 DB = DATA / "shelf.json"
 FF = shutil.which("ffmpeg")
-job = {"busy": False, "label": "", "value": 0, "error": False, "rev": 0}
+player_status = dict(busy=False, label="", error=False, rev=0, actual=None)
+job_thread = None
+job = {
+    "reading": False,
+    "busy": False,
+    "label": "",
+    "value": 0,
+    "error": False,
+    "rev": 0,
+}
 lock = threading.RLock()
 stop = threading.Event()
 thumbslots = threading.Semaphore(2)
@@ -142,12 +153,17 @@ def refresh():
             chosen[key] = dict(shelf["items"][key])
     for key, row in chosen.items():
         demo = key == DEMO_ID
+        row.setdefault("chapters", [])
+        row.setdefault("indexSource", "")
+        row.setdefault("indexStatus", "")
+        if row["times"]:
+            row["indexStatus"] = ""
         row.update(
             demo=demo,
             live=key in online,
             local=False,
             full=bool(row["times"]),
-            hasText=bool(row["times"] or row["transcript"]),
+            hasText=bool(row["times"] or row["transcript"] or row["chapters"]),
             sources=[],
             url=""
             if demo
@@ -178,36 +194,166 @@ def report(**fields):
         job.update(**fields)
 
 
+def open_original(key, a, b):
+    """Only accept an existing pair of times. The client cannot supply a destination."""
+    row = allrows[key]
+    check(not job.get("reading"), "请等收藏清单读取完成。")
+    check(not player_status["busy"], "正在打开原视频。")
+    check(row["kind"] == "video" and not row["demo"], "请选择抖音视频。")
+    check(
+        type(a) in (int, float)
+        and type(b) in (int, float)
+        and 0 <= a < b <= 100_000_000,
+        "时间无效",
+    )
+    marks = shelf["state"]["by"].get(key, {}).get("marks", [])
+    check(
+        any(
+            cue["start"] == a and cue["end"] == b
+            for group in (row["times"], row["chapters"], marks)
+            for cue in group
+        ),
+        "请点击已有的章节、字幕或书签。",
+    )
+    player_status.update(
+        busy=True, label="正在打开原视频并核对播放位置…", error=False, actual=None
+    )
+
+    def run():
+        try:
+            result = browser_session.seek(DATA, key, a, b)
+        except Exception:
+            result = dict(ok=False, message="无法打开原视频，请检查登录状态。")
+        with lock:
+            marker = f"{int(a // 60):02d}:{int(a % 60):02d}"
+            note = result["message"]
+            if not result["ok"]:
+                note += f" 可打开原作品，手动定位到 {marker}。"
+            player_status.update(
+                busy=False,
+                label=note,
+                error=not result["ok"],
+                actual=result.get("actual"),
+                rev=player_status["rev"] + 1,
+            )
+
+    threading.Thread(target=run, daemon=True, name="seek").start()
+    return {"ok": True}
+
+
+def _save_audio(key, times, note):
+    with lock:
+        if stop.is_set():
+            raise InterruptedError
+        if shelf["items"][key].get("times"):
+            return
+        # Copy only the modified row, leaving any intervening user edits intact.
+        updated = {**shelf, "items": shelf["items"].copy()}
+        row = dict(updated["items"][key], indexStatus=note)
+        if times:
+            row.update(times=times, indexSource="audio")
+        updated["items"][key] = row
+        commit(updated)
+        job["rev"] += 1
+
+
+def _listen(queue):
+    saved = failures = 0
+    total = len(queue)
+    for i, (key, track) in enumerate(queue.items(), 1):
+        if stop.is_set():
+            raise InterruptedError
+
+        def tick(value, n=i):
+            if stop.is_set():
+                raise InterruptedError
+            report(
+                label=f"本机听写 {n}/{total} · {value}% · 已完成 {saved} 条，可继续检索",
+                value=value,
+            )
+
+        tick(0)
+        try:
+            times = audio_index.process(track, tick, stop.is_set)
+        except InterruptedError:
+            raise
+        except audio_index.Pause:
+            return f"音轨访问受限，已停止。保留 {saved} 条听写，稍后可重新同步。", True
+        except Exception:
+            # Avoid disclosing signed URLs through exception messages.
+            _save_audio(key, [], "音轨或转写暂不可用，可在下次同步时重试")
+            failures += 1
+            if failures >= 3:
+                return (
+                    f"连续三条未能处理，已暂停。保留 {saved} 条听写，请检查网络和模型。",
+                    True,
+                )
+            continue
+        failures = 0
+        _save_audio(key, times, "" if times else "未识别到有效中文语音")
+        saved += bool(times)
+    tail = "，其余没有可识别语音或暂不可用" if saved < total else ""
+    return f"听写完成 {saved}/{total} 条{tail}。", False
+
+
+def _sync(listen):
+    tracks = {} if listen else None
+    live = browser_session.sync(
+        DATA, lambda n: report(label=f"已读取 {n} 条收藏"), stop.is_set, audio=tracks
+    )
+    check(live.get("status") == "end" and live.get("items"), "清单不完整")
+    rows = [catalog.normalize(x) for x in live["items"]]
+    with lock:
+        if stop.is_set():
+            raise InterruptedError
+        update = copy.deepcopy(shelf)
+        catalog.merge(update, {x["id"]: (x, {}) for x in rows}, online=True)
+        update.update(synced=[x["id"] for x in rows], at=live["at"])
+        queue = {}
+        for x in rows:
+            key = x["id"]
+            d = update["items"][key]
+            if d.get("times"):
+                d["indexStatus"] = ""
+            elif tracks and key in tracks:
+                d["indexStatus"] = "等待听写，未完成时可再次同步"
+                queue[key] = tracks[key]
+            else:
+                d["indexStatus"] = x.get("indexStatus", "")
+        commit(update)
+        job.update(reading=False, rev=job["rev"] + 1)
+    count = sum(bool(x["chapters"]) for x in rows)
+    subtitle_count = sum(bool(x["times"]) for x in rows)
+    msg = f"已同步 {len(rows)} 条 · {count} 条带章节 · {subtitle_count} 条自带时间字幕"
+    if not queue:
+        return msg + (" · 无新增可处理音轨" if listen else ""), False
+    note, error = _listen(queue)
+    return msg + " · " + note, error
+
+
 def launch(mode, items):
+    global job_thread
     check(not job["busy"], "已有任务运行中，请等它结束")
-    if mode == "asr":
+    syncing = mode in ("sync", "sync_audio")
+    if syncing:
+        check(not player_status["busy"], "请等原视频定位完成。")
+    if mode in ("asr", "sync_audio"):
         check(timing.available(), "请先安装转写依赖并配置本地模型")
     job.update(
         busy=True,
+        reading=syncing,
         value=0,
         error=False,
-        label="请在独立窗口登录抖音，进入收藏页。"
-        if mode == "sync"
-        else "正在读取本地资料…",
+        label="请在独立窗口登录抖音，进入收藏页。" if syncing else "正在读取本地资料…",
     )
     stop.clear()
 
     def run():
         try:
-            if mode == "sync":
-                live = douyin.fetch(
-                    DATA, lambda n: report(label=f"已读取 {n} 条收藏"), stop.is_set
-                )
-                check(live.get("status") == "end" and live.get("items"), "清单不完整")
-                rows = [catalog.normalize(x) for x in live["items"]]
-                with lock:
-                    if stop.is_set():
-                        raise InterruptedError
-                    update = copy.deepcopy(shelf)
-                    catalog.merge(update, {x["id"]: (x, {}) for x in rows}, online=True)
-                    update.update(synced=[x["id"] for x in rows], at=live["at"])
-                    commit(update)
-                msg = f"同步完成 · 抖音返回 {len(rows)} 条"
+            if syncing:
+                msg, error = _sync(mode == "sync_audio")
+                report(label=msg, error=error)
+                return
             elif mode == "refresh":
                 with lock:
                     refresh()
@@ -245,15 +391,16 @@ def launch(mode, items):
                 info = "操作已停止，已保存的记录仍然保留。"
             elif isinstance(e, douyin.SyncError):
                 info = str(e)
-            elif mode == "sync":
+            elif syncing and job["reading"]:
                 info = "同步没有完成，已保留旧清单。请检查网络和登录状态。"
             else:
                 info = "无法读取本机资料，请检查文件和目录权限。"
             report(label=info, error=True)
         finally:
-            report(busy=False, rev=job["rev"] + 1)
+            report(busy=False, reading=False, rev=job["rev"] + 1)
 
-    threading.Thread(target=run, daemon=True).start()
+    job_thread = threading.Thread(target=run, daemon=True)
+    job_thread.start()
 
 
 def edit(req):
@@ -267,7 +414,10 @@ def edit(req):
     if action == "cancel":
         stop.set()
         return {"ok": True}
-    if action in ("sync", "refresh", "asr"):
+    if action == "seek":
+        check(len(ids) == 1)
+        return open_original(ids[0], req.get("start"), req.get("end"))
+    if action in ("sync", "sync_audio", "refresh", "asr"):
         if action == "asr":
             ids = [
                 k
@@ -334,12 +484,30 @@ def edit(req):
                 )
             elif action == "mark":
                 a, b = float(req["start"]), float(req["end"])
-                d = allrows[key]["duration"]
+                item = allrows[key]
+                d = item["duration"] or max(
+                    (
+                        cue["end"]
+                        for group in (
+                            item["times"],
+                            item["chapters"],
+                            m.get("marks", []),
+                        )
+                        for cue in group
+                    ),
+                    default=0,
+                )
                 check(
                     math.isfinite(a)
                     and math.isfinite(b)
                     and 0 <= a < b <= max(d + 0.1, 0)
-                    and allrows[key]["local"],
+                    and item["kind"] == "video"
+                    and (
+                        item["local"]
+                        or item["times"]
+                        or item["chapters"]
+                        or m.get("marks")
+                    ),
                     "请检查起止时间是否在视频内",
                 )
                 name = text(req.get("name"), 120)
@@ -443,6 +611,8 @@ class Handler(BaseHTTPRequestHandler):
                         body = dict(**view, state=shelf["state"], job=job.copy())
                     elif path == "/api/export":
                         body = catalog.export(shelf)
+                    elif path == "/api/player":
+                        body = player_status.copy()
                     elif path == "/api/job":
                         body = job.copy()
                     else:
@@ -645,7 +815,12 @@ def serve(open_browser):
         try:
             srv.serve_forever()
         except KeyboardInterrupt:
+            pass
+        finally:
             stop.set()
+            browser_session.shutdown()
+            if job_thread is not None:
+                job_thread.join()
 
 
 if __name__ == "__main__":

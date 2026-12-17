@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import audio_index
+import catalog
 import math
+import os
 import re
 import time
 from collections import deque
@@ -58,7 +61,7 @@ def _item(raw: object) -> dict:
     ):
         kind = "image"
 
-    return {
+    result = {
         "id": str(ident),
         "title": _text(raw.get("desc"), 1800) or _text(raw.get("item_title"), 1800),
         "author": _text(author.get("nickname"), 110)
@@ -67,6 +70,10 @@ def _item(raw: object) -> dict:
         "kind": kind,
         "duration": duration if math.isfinite(duration) and duration > 0 else 0,
     }
+
+    if kind == "video":
+        result.update(catalog.web_text(raw, result["duration"]))
+    return result
 
 
 def _cursor(value: object) -> str:
@@ -78,7 +85,8 @@ def _cursor(value: object) -> str:
 class _Collection:
     """所有分页先留在内存里，只有确认末页后才可交给调用方保存。"""
 
-    def __init__(self):
+    def __init__(self, audio=None):
+        self.audio = audio
         self.items: dict[str, dict] = {}
         self.expected = "0"
         self.seen = {"0"}
@@ -114,7 +122,20 @@ class _Collection:
         before = len(self.items)
         for row in rows:
             item = _item(row)
-            self.items.setdefault(item["id"], item)
+            key = item["id"]
+            if (
+                key not in self.items
+                and item["kind"] == "video"
+                and not item.get("times")
+            ):
+                track, reason = audio_index.select(row, item["duration"])
+                if track is not None and self.audio is not None:
+                    self.audio[key] = track
+                if reason:
+                    item["indexStatus"] = reason
+                elif self.audio is None:
+                    item["indexStatus"] = "下次同步时可选本机听写"
+            self.items.setdefault(key, item)
             if len(self.items) > _LIMIT:
                 raise SyncError(f"本次读取超过 {_LIMIT} 条，已停止同步并保留旧清单。")
         if len(self.items) == before:
@@ -172,9 +193,9 @@ def _consume(collection: _Collection, request) -> bool | None:
 
 
 def _read(
-    page, progress: Callable[[int], None], stop: Callable[[], bool]
+    page, progress: Callable[[int], None], stop: Callable[[], bool], audio=None
 ) -> list[dict]:
-    collection = _Collection()
+    collection = _Collection(audio)
     pending = deque()
 
     def observe(request):
@@ -223,39 +244,59 @@ def _read(
         page.wait_for_timeout(250)
 
 
+def open_context(playwright, data: Path):
+    profile = data / "douyin-profile"
+    if profile.is_symlink():
+        raise SyncError("独立浏览器目录不能是符号链接。")
+    profile.mkdir(parents=True, mode=0o700, exist_ok=True)
+    try:
+        options = (
+            {"channel": "chrome"} if os.environ.get("SHIMIAO_USE_CHROME") == "1" else {}
+        )
+        return playwright.chromium.launch_persistent_context(
+            user_data_dir=str(profile.resolve()),
+            headless=False,
+            accept_downloads=False,
+            **options,
+        )
+    except Exception:
+        raise SyncError(
+            "无法打开独立浏览器，请关闭其他同步窗口并确认已运行 python -m playwright install chromium。"
+        ) from None
+
+
 def fetch(
     data: Path,
     progress: Callable[[int], None] = lambda n: None,
     stop: Callable[[], bool] = lambda: False,
+    audio=None,
+    context=None,
 ) -> dict:
-    """在调用线程启动可见的独立 Chromium，返回完整清单。调用方负责保存。"""
+    """Return the completed shelf. Optional ephemeral tracks never enter the snapshot."""
     _check_stop(stop)
     try:
         from playwright.sync_api import sync_playwright
     except ImportError:
         raise SyncError("请先安装可选依赖 playwright 及其 Chromium 浏览器。") from None
-    profile = data / "douyin-profile"
+    # Do not publish a partial queue if a login or pagination fails.
+    staged = {} if audio is not None else None
     try:
-        if profile.is_symlink():
-            raise SyncError("独立浏览器目录不能是符号链接。")
-        profile.mkdir(parents=True, mode=0o700, exist_ok=True)
-        with sync_playwright() as playwright:
+        if context is None:
+            with sync_playwright() as playwright:
+                ctx = open_context(playwright, data)
+                try:
+                    _check_stop(stop)
+                    page = ctx.pages[0] if ctx.pages else ctx.new_page()
+                    items = _read(page, progress, stop, staged)
+                finally:
+                    ctx.close()
+        else:
+            page = context.new_page()
             try:
-                context = playwright.chromium.launch_persistent_context(
-                    user_data_dir=str(profile.resolve()),
-                    headless=False,
-                    accept_downloads=False,
-                )
-            except Exception:
-                raise SyncError(
-                    "无法打开独立浏览器，请关闭其他同步窗口并确认已运行 python -m playwright install chromium。"
-                ) from None
-            try:
-                _check_stop(stop)
-                page = context.pages[0] if context.pages else context.new_page()
-                items = _read(page, progress, stop)
+                items = _read(page, progress, stop, staged)
             finally:
-                context.close()
+                if not page.is_closed():
+                    page.close()
     except SyncError:
         raise
     except OSError:
@@ -265,6 +306,8 @@ def fetch(
             "收藏读取中断，请确认浏览器保持打开并检查网络或登录状态。"
         ) from None
     _check_stop(stop)
+    if audio is not None:
+        audio.update(staged)
     return {
         "items": items,
         "status": "end",

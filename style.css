@@ -75,7 +75,7 @@ header h1 { font-size: 28px; margin: 0; letter-spacing: -.04em; overflow-wrap: a
 .item { display: flex; align-items: center; gap: 17px; padding: 17px 20px; border-bottom: 1px solid #eceee9; cursor: pointer }
 .item:last-child { border: 0 }
 .item:hover { background: #fbfcf9 }
-.item:focus-visible { outline: 2px solid var(--green); outline-offset: -3px }
+.item:focus-visible,.info:focus-visible { outline: 2px solid var(--green); outline-offset: 2px }
 .item.selected { background: #fff8e3 }
 .tile { width: 122px; aspect-ratio: 16/9; flex-shrink: 0; border-radius: 8px; display: grid; place-items: center; overflow: hidden; position: relative; background: #d5e9e3; color: #397369 }
 .tile img { position: absolute; inset: 0; height: 100%; width: 100%; object-fit: cover }
@@ -120,12 +120,15 @@ textarea { display: block }
 #panel details { border-top: 1px solid var(--line); margin: 18px 0; padding-top: 12px }
 summary { cursor: pointer; font-weight: 600 }
 .transcript { max-height: 340px; overflow: auto; font-size: 14px; white-space: pre-wrap; word-break: break-word }
-.transcript button { text-align: left; white-space: normal; border: 0; display: block; width: 100% }
+.cue { display: flex; align-items: center; gap: 10px; padding: 7px 0; border-bottom: 1px solid var(--line) }
+.cue:last-child { border-bottom: 0 }
+.cueText { flex: 1; min-width: 0; overflow-wrap: anywhere; white-space: pre-wrap; text-align: left; padding: 7px 0; border: 0 }
+.cueText:is(button) { padding: 7px; background: #f5f8f6 }
 .transcript b { color: var(--green); margin-right: 10px }
 
 .alert { color: #b74228 }
 .marks .row { padding: 6px 0; flex-wrap: nowrap }
-.marks .row button:first-child { white-space: normal; word-break: break-word; flex: 1; text-align: left }
+.marks .row .play,.markInfo { white-space: normal; word-break: break-word; flex: 1; text-align: left }
 .tip { font-size: 13px; color: var(--green); font-weight: 500 }
 .msg { font-size: 14px; color: #8a4c0f; margin: 9px 0 }
 .group { border-top: 1px solid var(--line); margin-top: 18px }
@@ -183,6 +186,41 @@ mark { color: #694509; background: #ffe5a4; border-radius: 3px; padding: 0 1px }
 .options { margin-top: 14px }
 #addFold { margin-top: 15px }
 #toast { width: max-content }
+.timing { display: flex; flex-direction: column; gap: 7px }
+.timing button { font-size: 14px; padding: 7px 12px }
+.seek { color: #fff; background: var(--green); border-color: transparent; font-weight: 600; font-variant-numeric: tabular-nums }
+.seek:enabled:hover { background: #075548 }
+.matchTime { justify-content: space-between; margin-bottom: 8px }
+.cue .seek,.marks .seek { font-size: 13px; padding: 6px 9px; color: #075548; background: #edf6f3; border-color: #d5e7de }
+.cue .seek:enabled:hover,.marks .seek:enabled:hover { background: #d9eee7 }
+.cue [data-bookmark] { font-size: 13px; padding: 6px 9px; color: var(--green) }
+.audioOption { padding: 15px; background: #f3f7f5; border: 1px solid #d8e7de; border-radius: 12px }
+.audioOption label { display: flex; gap: 8px; align-items: flex-start; font-weight: 600; font-size: 15px; color: var(--ink) }
+.audioOption input { accent-color: var(--green); width: 17px; height: 17px; margin: 3px 0 0; flex-shrink: 0 }
+.audioOption details { padding: 0; background: none; color: var(--green) }
+.audioOption p.hint { margin: 5px 0 }
+.audioOption > :last-child { margin-bottom: 0 }
+#player {
+  position: fixed;
+  right: 22px;
+  bottom: 22px;
+  z-index: 9;
+  width: max-content;
+  max-width: min(520px, calc(100vw - 44px));
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  border-radius: 12px;
+  box-shadow: 0 5px 20px #132f2d24;
+  padding: 12px 16px;
+  background: var(--deep);
+  color: #fff;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+#player.error { background: #662e1f }
+#player a { color: #ffdf99; display: block; margin-top: 5px; text-decoration: underline }
+#player button { width: 30px; height: 30px; flex-shrink: 0; color: white; background: #ffffff20 }
 
 @media (max-width: 930px) {
   main { margin: 0; width: 100%; padding: 24px 5vw 46px }
@@ -215,7 +253,12 @@ mark { color: #694509; background: #ffe5a4; border-radius: 3px; padding: 0 1px }
   .tile { width: 70px; height: 64px }
   .info { min-width: calc(100% - 116px) }
   .title { font-size: 15px }
-  .item .play { margin-left: auto }
+  .timing { margin-left: auto; flex-direction: row; flex-wrap: wrap; justify-content: flex-end }
+  .timing button,.timing .play { font-size: 13px; padding: 6px 9px }
+  .marks .row,.cue { flex-wrap: wrap }
+  .marks .row .play,.markInfo,.cueText { min-width: min(100%, 144px) }
+  .marks .row .seek,.cue .seek { margin-left: auto }
+  .cue:has([data-bookmark]) .cueText { flex-basis: 100% }
   .arrow { display: none }
   .bar #nfound { font-size: 13px }
   .meta { gap: 3px 6px; margin-top: 4px }

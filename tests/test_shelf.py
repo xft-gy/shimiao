@@ -126,6 +126,19 @@ class ShelfTests(unittest.TestCase):
             (row["title"], row["author"], row["kind"]), ("指南", "小拾", "article")
         )
 
+    def test_online_bookmark_without_mp4(self):
+        self.add(
+            json.dumps([dict(id=KEY, chapters=[dict(start=6, end=12.5, text="示例")])])
+        )
+        self.assertFalse(server.allrows[KEY]["local"])
+        server.edit(dict(action="mark", ids=[KEY], start=7, end=11, name="记住这一步"))
+        mark = server.shelf["state"]["by"][KEY]["marks"][0]
+        self.assertEqual(mark["start"], 7)
+        with self.assertRaises(ValueError):
+            server.edit(dict(action="mark", ids=[KEY], start=1, end=120, name="超长"))
+        server.edit(dict(action="unmark", ids=[KEY], mark=mark["id"]))
+        self.assertEqual(server.shelf["state"]["by"][KEY]["marks"], [])
+
     def test_subtitles(self):
         lines = catalog.parse_sub(
             "WEBVTT\n\n00:01.500 --> 00:04.000\n识别字幕".encode()

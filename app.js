@@ -52,7 +52,8 @@ const dlog = $('#drawer'), form = $('#form'), q = $('#q'), filter = $('#filter')
 const pageSize = 24;
 let data, docs = [], files = {}, state, page = 'all', folder = '', scope = 'all', size = pageSize;
 let batch = false, hits = [], active, clip, stopAt = null;
-let waiting, toastTimer, lastJob = -1;
+let waiting, toastTimer, lastJob = -1, polling = false;
+let reading = false, playerBusy = false, playerTimer;
 const chosen = new Set();
 
 function notify(message) {
@@ -119,21 +120,32 @@ async function act(action, args = {}) {
 async function load() {
   data = await api('/api/list');
   docs = data.items;
+  for (const d of docs) d.chapters ??= [];
   files = Object.fromEntries(docs.map(d => [d.id, d]));
   for (const id of chosen) if (!files[id]) chosen.delete(id);
   $('#loading').hidden = true;
   setState(data.state);
+  // 后台索引只刷新列表。保持正在播放的视频、未保存的备注和弹窗表单原样。
+  const updated = active && files[active.id];
+  if (updated && $('#indexRefresh')) {
+    $('#indexRefresh').hidden = updated.times.length === active.times.length &&
+      updated.chapters.length === active.chapters.length && updated.indexStatus === active.indexStatus;
+  }
   lastJob = data.job.rev;
   statusBar(data.job);
 }
 
 function statusBar(job) {
   clearTimeout(waiting);
+  if (reading !== !!job.reading) {
+    reading = !!job.reading;
+    updateSeekButtons();
+  }
   const box = $('#run');
   box.hidden = !job.busy && !job.label;
   box.classList.toggle('error', !!job.error);
   if (!box.hidden) {
-    box.innerHTML = `<span>${esc(job.label)}</span><div class="grow"></div>
+    box.innerHTML = `<span>${esc(job.label)}${reading ? ' · 读完清单后可回抖音定位' : ''}</span><div class="grow"></div>
       ${job.busy ? '<button id="stop">停止</button>' : '<button id="dismiss">知道了</button>'}`;
     if ($('#stop')) $('#stop').onclick = () => act('cancel');
     if ($('#dismiss')) $('#dismiss').onclick = () => box.hidden = true;
@@ -143,9 +155,18 @@ function statusBar(job) {
 }
 
 async function poll() {
-  const job = await api('/api/job');
-  if (!job.busy && job.rev !== lastJob) await load();
-  else statusBar(job);
+  if (polling) return;
+  clearTimeout(waiting);
+  polling = true;
+  try {
+    const job = await api('/api/job');
+    if (job.rev !== lastJob) await load();
+    else statusBar(job);
+  } catch (error) {
+    statusBar({busy: false, error: true, label: errorMessage(error) + ' 请刷新页面查看最新进度。'});
+  } finally {
+    polling = false;
+  }
 }
 
 async function launch(action, ids = []) {
@@ -154,6 +175,83 @@ async function launch(action, ids = []) {
   clearBatch();
   await poll();
 }
+
+const browserSetup = `<p>在启动拾秒的 Python 环境中安装 Playwright 和 Chromium，然后重启拾秒。</p>
+  <pre>python -m pip install playwright
+python -m playwright install chromium</pre>`;
+
+function seekButton(d, cue) {
+  if (d.demo || d.kind !== 'video' || !Number.isFinite(cue?.start) || cue.start < 0 ||
+      !Number.isFinite(cue.end) || cue.end <= cue.start) return '';
+  return `<button class="seek" data-seek="${esc(d.id)}" data-start="${cue.start}" data-end="${cue.end}"
+    title="${seekHint()}" ${reading || playerBusy ? 'disabled' : ''}>回抖音 ${at(cue.start)}</button>`;
+}
+
+function seekHint() {
+  if (reading) return '正在读取收藏清单，读完后可用';
+  if (playerBusy) return '正在定位，请稍候';
+  return data.features.sync ? '在独立浏览器窗口中打开抖音原作并定位' : '查看手动定位方式与组件安装说明';
+}
+
+function updateSeekButtons() {
+  for (const button of document.querySelectorAll('[data-seek]')) {
+    button.disabled = reading || playerBusy;
+    button.title = seekHint();
+  }
+}
+
+function manualLink(d, start) {
+  const url = workUrl(d.url || '');
+  return url ? `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">打开原作，手动定位到 ${at(start)} ↗</a>` : '';
+}
+
+// 播放器和同步、转写任务分别轮询。转写过程中仍可使用原作定位。
+function playerStatus(result, d, start) {
+  const box = $('#player');
+  clearTimeout(playerTimer);
+  if (playerBusy !== !!result.busy) {
+    playerBusy = !!result.busy;
+    updateSeekButtons();
+  }
+  const message = result.label || (playerBusy ? '正在打开抖音原作…' : '请查看独立浏览器窗口');
+  box.dataset.id = d.id;
+  box.hidden = false;
+  box.classList.toggle('error', !!result.error);
+  box.innerHTML = `<div>${esc(message)}${result.error ? manualLink(d, start) : ''}</div>
+    ${playerBusy ? '' : '<button class="x" aria-label="关闭播放提示">×</button>'}`;
+  if (playerBusy) return;
+  box.querySelector('button').onclick = () => box.hidden = true;
+  if (!result.error) playerTimer = setTimeout(() => box.hidden = true, 5200);
+}
+
+async function seek(button) {
+  const {seek: id, start, end} = button.dataset;
+  const d = files[id];
+  if (!d || d.demo || d.kind !== 'video' || playerBusy || reading) return;
+  $('#movie')?.pause();
+  if (!data.features.sync) {
+    return pop('回抖音定位', `<p>自动定位需要浏览器组件。也可以打开抖音网页，拖动进度条。</p>
+      <p>${manualLink(d, Number(start))}</p>${browserSetup}`, null, '知道了');
+  }
+  $('#toast').hidden = true;
+  const target = Number(start);
+  playerStatus({busy: true}, d, target);
+  try {
+    await act('seek', {ids: [id], start: target, end: Number(end)});
+    while (playerBusy) {
+      const result = await api('/api/player');
+      playerStatus(result, d, target);
+      if (result.busy) await new Promise(resolve => setTimeout(resolve, 700));
+    }
+  } catch (error) {
+    playerStatus({error: true, label: errorMessage(error)}, d, target);
+  }
+}
+
+document.addEventListener('click', event => {
+  const button = event.target.closest('[data-seek]');
+  if (button) seek(button);
+});
 
 function pop(title, content, apply, caption = '确定', alt = '') {
   if (form.open) form.close();
@@ -321,7 +419,7 @@ async function tryDemo() {
 
 function exportBackup() {
   pop('导出 JSON 备份', `
-    <p>备份包含收藏清单、正文、时间字幕、文件夹、备注、标签和书签。请妥善保管这个文件。</p>
+    <p>备份包含收藏清单、正文、章节、时间字幕、文件夹、备注、标签和书签。请妥善保管这个文件。</p>
     <p>登录信息、视频文件和演示素材不会导出。换电脑后可从「导入清单」恢复，再关联原视频。</p>`, async () => {
     const blob = await api('/api/export');
     const link = document.createElement('a');
@@ -340,6 +438,7 @@ function clearBatch() {
 
 function navigate(view, which = '') {
   $('#toast').hidden = true;
+  if (!playerBusy) $('#player').hidden = true;
   page = view;
   folder = which;
   q.value = '';
@@ -399,7 +498,8 @@ function selectedView(d) {
 
 function filterOK(d) {
   return {
-    local: d.local, text: d.hasText, time: d.times.length, empty: !d.hasText, video: d.kind === 'video',
+    local: d.local, text: d.hasText, time: d.times.length, chapter: d.chapters.length,
+    empty: !d.hasText, video: d.kind === 'video',
     other: d.kind !== 'video', fresh: !d.meta.seen, '': true
   }[filter.value];
 }
@@ -416,7 +516,7 @@ function draw() {
   $('#add').hidden = empty;
   $('#export').disabled = !docs.some(d => !d.demo) && !state.folders.length;
   if (empty) {
-    $('#notice').textContent = '数据保存在本机。离线导入无需登录，也无需安装扩展。';
+    $('#notice').textContent = '数据保存在本机。离线导入无需登录或安装额外组件。';
     return;
   }
 
@@ -431,6 +531,7 @@ function draw() {
   $('#notice').textContent = [
     group.filter(d => d.hasText).length + ' 条有文字',
     group.filter(d => d.times.length).length + ' 条有时间字幕',
+    group.filter(d => d.chapters.length).length + ' 条有章节',
     hints[page] || '整理结果仅保存在本机'
   ].join('　·　');
   $('#fields').innerHTML = Object.entries(fields).map(([key, name]) =>
@@ -476,7 +577,7 @@ function noResults(term) {
   };
   let body = messages[page] || '打开作品，在详情里标记状态。';
   if (term || filter.value) {
-    body = scope === 'text' ? '仅搜索已保存的文字和字幕。' : '可以换个词，或清空当前筛选。';
+    body = scope === 'text' ? '仅搜索已保存的正文、字幕和章节。' : '可以换个词，或清空当前筛选。';
     body += '<div class="row">';
     if (term && scope === 'title') body += '<button id="toText" class="prime">改查视频内容</button>';
     body += '<button id="reset">清空筛选</button></div>';
@@ -492,31 +593,37 @@ function highlight(source) {
     i % 2 ? '<mark>' + esc(p) + '</mark>' : esc(p)).join('');
 }
 
+const hitLabel = hit => hit.label === '章节' ? '章节（非逐字）' : hit.label;
+const subtitleSource = d => ({audio: '本机音轨转写', captions: '页面字幕'})[d.indexSource] || '时间字幕';
+
 function card({d, hit}) {
   const m = d.meta;
   const pill = (s, c = '') => `<span class="pill ${c}">${esc(s)}</span>`;
   const title = d.title.split(/\s+#/)[0].trim() || d.title;
   const tile = d.demo ? $('#start svg').outerHTML
     : '<strong>' + esc([...(d.author || types[d.kind]).trim()].slice(0, 2).join('')) + '</strong>';
-  const note = hit.excerpt ? `<p>${pill(hit.label)} ${highlight(hit.excerpt)}</p>`
+  const note = hit.excerpt ? `<p>${pill(hitLabel(hit))} ${highlight(hit.excerpt)}</p>`
     : m.note ? `<p>${esc(m.note.slice(0, 100))}</p>` : '';
   const selected = chosen.has(d.id);
-  const timing = hit.start == null ? '' : `<span class="play">${d.local ? '▶ ' : ''}${at(hit.start)}</span>`;
-  return `<div role="${batch ? 'checkbox' : 'button'}" tabindex="0"
-      ${batch ? 'aria-checked="' + selected + '"' : ''}
+  const local = hit.start != null && d.local
+    ? `<button class="play">▶ ${d.demo ? '' : '本机 '}${at(hit.start)}</button>` : '';
+  const timing = local + seekButton(d, hit);
+  return `<div ${batch ? 'role="checkbox" tabindex="0" aria-checked="' + selected + '"' : ''}
       class="item ${selected ? 'selected' : ''}" data-key="${esc(d.id)}">
     ${batch ? '<span aria-hidden="true" class="check">' + (selected ? '✓' : '') + '</span>' : ''}
     <div class="tile ${d.demo ? 'demoTile' : 'hue' + Number(d.id.slice(-3)) % 5}">${tile}
       ${d.local && data.features.thumb ? `<img alt="" loading="lazy" src="/thumb/${esc(d.id)}">` : ''}
       ${d.duration > 0 ? `<span class="duration">${at(d.duration)}</span>` : ''}
     </div>
-    <div class="info">
+    <div class="info" ${batch ? '' : 'role="button" tabindex="0"'}>
       <div class="title">${highlight(title.slice(0, 160))}</div>
       <div class="meta">
         ${d.demo ? pill('虚构演示', 'gold') : ''}
         ${d.author ? `<span>${esc(d.author)}</span>` : ''}
         <span>${types[d.kind]}</span>
-        ${d.times.length ? pill('时间字幕') : d.hasText ? pill('可查正文') : '<span>仅清单</span>'}
+        ${d.times.length ? pill(subtitleSource(d)) : ''}
+        ${d.chapters.length && hit.label !== '章节' ? pill('章节（非逐字）') : ''}
+        ${!d.hasText ? '<span>仅清单</span>' : !d.chapters.length && !d.times.length ? pill('可查正文') : ''}
         ${m.folder ? pill(m.folder, 'gold') : ''}
         ${m.marks?.length ? pill(m.marks.length + ' 枚书签', 'gold') : ''}
         ${m.pin ? pill('稍后看') : ''}${m.seen ? pill('已看完') : ''}
@@ -524,7 +631,7 @@ function card({d, hit}) {
       </div>
       ${note}
     </div>
-    ${batch ? '' : timing || '<span class="arrow">›</span>'}
+    ${batch ? '' : timing ? `<div class="timing">${timing}</div>` : '<span class="arrow">›</span>'}
     </div>`;
 }
 
@@ -573,51 +680,67 @@ function jump(start, end) {
   else v.addEventListener('loadedmetadata', go, {once: true});
 }
 
-function markForm(m = null) {
+function markForm(m = null, cue = null) {
   const v = $('#movie');
-  if (!v) return;
-  if (!m && clip.start == null && v.readyState < 1) return notify('正在读取视频，请稍候');
-  const pos = v.currentTime;
-  const useClip = clip.start != null && pos >= clip.start - .5 && pos <= clip.end + .65;
-  const duration = v.duration || active.duration;
-  const start = m?.start ?? (useClip ? clip.start : Math.max(0, Math.min(pos, duration - .1)));
-  const end = m?.end ?? (useClip ? Math.min(clip.end, duration) : Math.min(start + 15, duration));
-  v.pause();
+  if (v && !m && clip.start == null && v.readyState < 1) return notify('正在读取视频，请稍候');
+  const pos = v?.currentTime || 0;
+  const useClip = clip.start != null && (!v || (pos >= clip.start - .5 && pos <= clip.end + .65));
+  const range = m || cue || (useClip ? clip : null) || (!v && (active.times[0] || active.chapters[0]));
+  let duration = v?.duration || active.duration || 0;
+  if (!duration) {
+    for (const entries of [active.times, active.chapters, active.meta.marks || []]) {
+      for (const entry of entries) duration = Math.max(duration, entry.end);
+    }
+  }
+  const start = range?.start ?? Math.max(0, Math.min(pos, duration - .1));
+  const end = Math.min(range?.end ?? start + 15, duration);
+  const name = m?.name || cue?.text || q.value.trim() || range?.text || '';
+  v?.pause();
   pop(m ? '编辑书签' : '夹个书签', `
     <label>下次会拿什么词查它？
-      <input id="markname" maxlength="120" placeholder="给片段起个名字" value="${esc(m?.name || q.value.trim())}">
+      <input id="markname" maxlength="120" placeholder="给片段起个名字" value="${esc(name.slice(0, 120))}">
     </label>
     <div class="row">
       <label>从<input id="begin" value="${clock(start)}"></label>
       <label>到<input id="end" value="${clock(end)}"></label>
     </div>
-    <div class="hint">填写分秒或总秒数，可带小数。书签只记录时间和名字，保留完整视频。</div>`, async () => {
+    <div class="hint">填写分秒或总秒数，可带小数。最晚到 ${clock(duration)}。书签仅保存在本机。</div>`, async () => {
     const a = seconds($('#begin').value), b = seconds($('#end').value);
-    if (!Number.isFinite(a) || !Number.isFinite(b) || a < 0 || b <= a || b > active.duration + .1) {
+    if (!Number.isFinite(a) || !Number.isFinite(b) || a < 0 || b <= a || b > duration + .1) {
       throw new Error('请检查片段的起止时间');
     }
     await act('mark', {ids: [active.id], start: a, end: b, name: $('#markname').value, mark: m?.id});
-    refreshMarks();
+    refreshMarks(m?.id);
     notify('书签已保存');
   }, '保存书签', m ? '<button id="delmark" class="alert">删除书签</button>' : '');
   if (m) $('#delmark').onclick = () => pop('删除这枚书签？', '视频和其他笔记都会保留。', async () => {
     await act('unmark', {ids: [active.id], mark: m.id});
-    refreshMarks();
+    refreshMarks(m.id);
   }, '删除');
 }
 
-function refreshMarks() {
+function refreshMarks(changedId) {
   const list = $('#marks');
   if (!list) return;
-  list.innerHTML = (active.meta.marks || []).map(m => `<div class="row">
-    <button class="play" data-mark="${esc(m.id)}">${active.local ? '▶　' : ''}${at(m.start)} – ${at(m.end)}　${esc(m.name)}</button>
-    ${active.local ? `<button data-rename="${esc(m.id)}">编辑</button>` : ''}
-    </div>`).join('') || '<span class="hint">暂停在想记住的位置，再点「夹个书签」。</span>';
+  // 编辑或删除命中的书签后，只保留列表中的最新入口，避免提交旧时间。
+  if (changedId) {
+    const box = $('#panel .box');
+    if (box?.dataset.match === changedId) box.remove();
+    if (clip.mark === changedId || clip.id === changedId) {
+      clip = active.meta.marks?.find(m => m.id === changedId) || {};
+    }
+  }
+  list.innerHTML = (active.meta.marks || []).map(m => {
+    const label = `${at(m.start)} – ${at(m.end)}　${esc(m.name)}`;
+    const info = active.local ? `<button class="play" data-mark="${esc(m.id)}">▶　${label}</button>`
+      : `<span class="markInfo">${label}</span>`;
+    return `<div class="row">${info}${seekButton(active, m)}
+      ${active.kind === 'video' ? `<button data-rename="${esc(m.id)}">编辑</button>` : ''}</div>`;
+  }).join('') || `<span class="hint">${active.local ? '暂停在想记住的位置，再点「夹个书签」。' : '从字幕或章节选一段，点「夹个书签」保存时间。'}</span>`;
   list.onclick = event => {
     const id = event.target.dataset.mark || event.target.dataset.rename;
     const m = active.meta.marks?.find(z => z.id === id);
     if (!m) return;
-    if (!active.local) return notify('关联本机 MP4 后即可播放或编辑书签。');
     if (event.target.dataset.rename) markForm(m);
     else {
       clip = m;
@@ -626,29 +749,41 @@ function refreshMarks() {
   };
 }
 
-function tlist() {
-  const list = $('#segments');
-  const word = $('#inside').value.toLowerCase().trim();
-  list.innerHTML = active.times.map((t, i) => t.text.toLowerCase().includes(word)
-    ? `<button data-index="${i}"><b>${at(t.start)}</b>${esc(t.text)}</button>` : ''
-  ).join('') || '没找到这句原话。';
+function renderCues(list, cues, word = '') {
+  list.innerHTML = cues.map((t, i) => {
+    if (word && !t.text.toLowerCase().includes(word)) return '';
+    const text = `<b>${at(t.start)}</b>${esc(t.text)}`;
+    const body = active.local ? `<button class="cueText" data-index="${i}">▶ ${text}</button>`
+      : `<span class="cueText">${text}</span>`;
+    const mark = !active.local && active.kind === 'video'
+      ? `<button data-bookmark="${i}">夹个书签</button>` : '';
+    return `<div class="cue">${body}${seekButton(active, t)}${mark}</div>`;
+  }).join('') || '没有匹配的字幕。';
   list.onclick = event => {
-    const b = event.target.closest('button');
+    const mark = event.target.closest('[data-bookmark]');
+    if (mark) return markForm(null, cues[mark.dataset.bookmark]);
+    const b = event.target.closest('[data-index]');
     if (!b) return;
-    if (!active.local) return notify('关联本机 MP4 后即可定位播放。');
-    clip = active.times[b.dataset.index];
+    clip = cues[b.dataset.index];
     jump(clip.start, clip.end);
   };
 }
 
 function mediaControls(d) {
   if (d.kind !== 'video') return '';
-  const message = d.local
-    ? (d.full ? '本机视频和时间字幕已就绪。' : '关联已有的 SRT 或 VTT，或用本机语音模型生成时间字幕。')
-    : '关联同一作品的 MP4 和时间字幕，即可从搜索结果跳到对应片段。';
+  const canSeek = !d.demo && (d.times.length || d.chapters.length || d.meta.marks?.length);
+  const tips = [];
+  if (d.indexStatus) tips.push(esc(d.indexStatus));
+  if (canSeek) tips.push(data.features.sync
+    ? '点「回抖音」可在独立窗口定位。若定位失败，可打开抖音原作手动跳转。'
+    : '自动定位需安装 Playwright 和 Chromium，也可点「抖音原作」手动定位。');
+  if (d.local && !d.full) tips.push('可关联 SRT 或 VTT 字幕，或在本机生成时间字幕。');
+  if (!d.local && !canSeek) tips.push('关联 SRT 或 VTT 字幕后，可以按时间回抖音定位。');
+  if (!d.local) tips.push('关联本机 MP4 后还可离线播放。');
+  if (d.demo) tips.push('演示视频和时间字幕已就绪。');
   return `<div class="group">
     <h3>视频与文字</h3>
-    <p class="hint">${message}</p>
+    <p class="hint">${tips.join('<br>')}</p>
     <div class="row">
       ${!d.local ? '<button id="pair">关联本机 MP4</button><input type="file" id="movieInput" accept=".mp4" hidden>' : ''}
       ${!d.full ? '<button id="sub">关联字幕</button><input type="file" id="subInput" accept=".srt,.vtt" hidden>' : ''}
@@ -662,6 +797,7 @@ function detail(d, h) {
   clip = h;
   stopAt = null;
   const m = d.meta;
+  const canMark = d.kind === 'video' && (d.local || d.times.length || d.chapters.length);
   const labels = {pin: ['稍后看', '移出稍后看'], seen: ['标为已看完', '标为未看'], archive: ['归档', '移出归档']};
   const url = !d.demo && d.url && workUrl(d.url);
   const source = d.demo ? '虚构演示' : [d.live && '抖音同步', d.imported && '本地导入'].filter(Boolean).join('、') || '历史同步';
@@ -672,17 +808,21 @@ function detail(d, h) {
       <button class="x" id="close" aria-label="关闭">×</button>
     </div>
     <h2>${esc(d.title.slice(0, 170))}</h2><span class="hint">${esc(lead)}</span>
+    <p class="msg" id="indexRefresh" role="status" hidden>这条作品的索引已更新，重新打开详情即可查看。</p>
     ${d.local ? `<video id="movie" controls preload="metadata" playsinline src="/video/${esc(d.id)}"></video>` : ''}
-    ${h.excerpt ? `<div class="box">
-      ${h.start != null ? `<b>${at(h.start)} – ${at(h.end)}　${esc(h.label)}</b><br>` : ''}
+    ${h.excerpt ? `<div class="box" data-match="${esc(h.mark)}">
+      ${h.start != null ? `<div class="row matchTime"><b>${at(h.start)} – ${at(h.end)}　${esc(hitLabel(h))}</b>${seekButton(d, h)}</div>` : ''}
       ${highlight(h.excerpt)}</div>` : ''}
     <div class="row options">
-      ${d.local ? '<button class="prime" id="mark">＋ 夹个书签</button>' : ''}
+      ${canMark ? '<button class="prime" id="mark">＋ 夹个书签</button>' : ''}
       ${Object.keys(labels).map(k => `<button id="${k}">${labels[k][+!!m[k]]}</button>`).join('')}
     </div>
-    ${d.local || m.marks?.length ? '<h3>片段书签</h3><div class="marks" id="marks"></div>' : ''}
+    ${canMark || m.marks?.length ? '<h3>片段书签</h3><div class="marks" id="marks"></div>' : ''}
     ${mediaControls(d)}
-    ${d.times.length ? `<details id="timeDetail"><summary>时间字幕 · ${d.times.length} 段</summary>
+    ${d.chapters.length ? `<details id="chapterDetail" ${!d.times.length ? 'open' : ''}>
+      <summary>章节（非逐字） · ${d.chapters.length} 段</summary>
+      <div class="transcript" id="chapters"></div></details>` : ''}
+    ${d.times.length ? `<details id="timeDetail"><summary>时间字幕 · ${d.times.length} 段${d.indexSource ? ' · ' + esc(subtitleSource(d)) : ''}</summary>
       <p><input type="search" placeholder="在这条视频里查原话" id="inside" aria-label="查原话"></p>
       <div class="transcript" id="segments"></div></details>` : ''}
     ${d.transcript ? `<details><summary>已保存的文字</summary><p class="transcript">${esc(d.transcript)}</p></details>` : ''}
@@ -699,6 +839,8 @@ function detail(d, h) {
         <button id="save" class="prime">保存整理</button><span class="tip" role="status" id="tip"></span>
       </div>
     </div>`;
+  if (!playerBusy && $('#player').dataset.id !== d.id) $('#player').hidden = true;
+  dlog.append($('#player'));
   if (!dlog.open) dlog.showModal();
   dlog.scrollTop = 0;
   $('#close').onclick = () => dlog.close();
@@ -721,6 +863,7 @@ function detail(d, h) {
   };
   for (const node of ['#assign', '#tags', '#note']) $(node).oninput = () => $('#tip').textContent = '未保存';
   refreshMarks();
+  if (canMark) $('#mark').onclick = () => markForm();
   if (d.local) {
     const v = $('#movie');
     v.ontimeupdate = () => {
@@ -730,15 +873,16 @@ function detail(d, h) {
       }
     };
     v.onerror = () => notify('当前浏览器无法播放此视频，请检查 MP4 编码。');
-    $('#mark').onclick = () => markForm();
     if (h.start != null) jump(h.start, h.end);
   }
   if ($('#inside')) {
+    const tlist = () => renderCues($('#segments'), d.times, $('#inside').value.toLowerCase().trim());
     $('#inside').oninput = tlist;
     $('#timeDetail').ontoggle = () => {
       if ($('#timeDetail')?.open) tlist();
     };
   }
+  if ($('#chapters')) renderCues($('#chapters'), d.chapters);
   if ($('#asr')) $('#asr').onclick = () => askAsr([d.id]);
   function pair(btn, field, type) {
     if (!$(btn)) return;
@@ -770,18 +914,20 @@ dlog.onclose = () => {
   if (dlog.open) return;
   $('#movie')?.pause();
   if (dlog.contains($('#toast'))) document.body.append($('#toast'));
+  document.body.append($('#player'));
   $('#panel').replaceChildren();
   active = null;
 };
+
+const modelSetup = `<p>在启动拾秒的 Python 环境中安装转写依赖。</p>
+  <pre>python -m pip install faster-whisper zhconv</pre>
+  <p>准备好本地 faster-whisper 模型，将环境变量 <code>SHIMIAO_MODEL</code> 设为模型目录的完整路径，然后重启拾秒。</p>`;
 
 function askAsr(ids) {
   ids = ids.filter(i => files[i].local && !files[i].full);
   if (!ids.length) return notify('请选择已关联本机视频且没有时间字幕的作品。');
   if (!data.features.asr) {
-    return pop('启用本机转写', `
-      <p>在启动拾秒的 Python 环境中安装转写依赖。</p>
-      <pre>python -m pip install faster-whisper zhconv</pre>
-      <p>准备好本地 faster-whisper 模型目录，将环境变量 <code>SHIMIAO_MODEL</code> 设为这个目录的完整路径，重启拾秒。</p>
+    return pop('启用本机转写', modelSetup + `
       <p class="hint">也可直接关联 UTF-8 编码的 SRT 或 VTT 字幕，无需模型。</p>`, null, '知道了');
   }
   pop('在本机生成时间字幕？',
@@ -790,33 +936,41 @@ function askAsr(ids) {
 }
 
 function sync() {
-  const scope = `<p>仅在你主动同步时读取当前账号的收藏清单。不会下载整库视频，也不会增删或修改抖音收藏。</p>`;
+  const scope = `<p>只读同步会保存收藏清单，并自动索引清单里提供的章节和字幕。章节只概括主题，逐句字幕取决于页面实际提供的内容。</p>`;
+  const audio = `<div class="audioOption">
+    <label><input type="checkbox" id="syncAudio" ${!data.features.sync || !data.features.asr ? 'disabled' : ''}>
+      同步后自动听写可用的新音轨</label>
+    <p class="hint">仅处理允许保存且你有权使用的独立音轨。需要本机语音模型，会消耗网络流量。临时音轨处理后清理，停止任务会保留已完成的转写。</p>
+    <p class="hint">部分作品没有可用音轨，自动听写也可能出错。</p>
+    ${data.features.asr ? '' : `<details><summary>本机转写尚未配置，查看安装步骤</summary>${modelSetup}</details>`}
+  </div>`;
   if (!data.features.sync) {
-    return pop('启用只读同步', scope + `
-      <p>在启动拾秒的 Python 环境中安装 Playwright 和 Chromium，然后重启拾秒。</p>
-      <pre>python -m pip install playwright
-python -m playwright install chromium</pre>
-      <p class="hint">也可以直接粘贴链接或导入清单，离线使用无需安装这些组件。</p>`, null, '知道了');
+    return pop('启用只读同步', scope + browserSetup + audio + `
+      <p class="hint">粘贴链接和导入清单可离线使用，无需安装这些组件。</p>`, null, '知道了');
   }
   pop('只读同步抖音收藏', scope + `
-    <p>请在独立浏览器窗口中登录抖音并进入收藏页，等待清单读取完成。登录状态保存在本机。</p>
-    <p class="hint">「抖音同步」仅显示上次成功读取的收藏。之后未再出现的作品保留在「全部记录」。</p>
+    <p>请在独立浏览器窗口中登录抖音并进入收藏页。登录状态保存在本机，抖音收藏保持原样。</p>
+    ${audio}
+    <p class="hint">「抖音同步」显示上次成功读取的清单，历史作品仍在本机。读完清单后，即使转写尚未结束，也能回抖音定位。</p>
     <details><summary>如果浏览器无法启动</summary>
-      <p>在运行拾秒的 Python 环境中安装 Chromium，再重启拾秒。</p>
-      <pre>python -m playwright install chromium</pre>
-    </details>`, () => launch('sync'), '开始同步');
+      ${browserSetup}
+    </details>`, () => launch($('#syncAudio').checked ? 'sync_audio' : 'sync'), '开始同步');
 }
 
 function help() {
   pop('拾秒怎么用', `
     <b>添加收藏</b>
     <p>粘贴完整的抖音作品链接，或导入 UTF-8 编码的 CSV、JSON 清单。两种方式都能离线使用。链接只保存你提供的信息，标题和作者可以手动填。</p>
-    <b>找回一句话</b>
-    <p>有文字稿、正文或字幕的作品可以查「视频内容」。关联本机 MP4 和时间字幕后，点击搜索结果就能定位播放。字幕可导入 SRT、VTT，也可用本机模型生成。</p>
+    <b>查视频内容</b>
+    <p>可以搜索正文、字幕和章节。章节只标主题，普通正文没有时间。同步时会自动索引清单提供的章节和字幕，也可勾选本机听写，处理有权保存的可用独立音轨。部分作品只有清单信息。</p>
+    <b>回抖音看原作</b>
+    <p>命中时间字幕、章节或书签时，点「回抖音」可在独立浏览器中尝试定位，无需本机 MP4。自动定位需要 Playwright 和 Chromium。遇到登录验证或定位失败，可打开抖音原作，手动拖到标出的时间。</p>
+    <b>离线播放</b>
+    <p>关联本机 MP4 后，点击带时间的搜索结果可直接在拾秒播放。字幕可导入 SRT、VTT，也可用本机模型生成。</p>
     <b>整理与回看</b>
-    <p>打开作品后，选择文件夹、填标签、写备注，再点「保存整理」。暂停播放后可给片段夹书签，下次搜书签名即可找到。归档的作品单独显示。</p>
+    <p>点章节或字幕旁的「夹个书签」保存片段，无需本机视频。也可暂停本机视频夹书签。下次搜书签名就能回看。文件夹、标签和备注请点「保存整理」。</p>
     <b>数据范围</b>
-    <p>整理和书签都只保存在本机。「抖音同步」可选，仅在你发起时读取收藏清单，不会修改抖音收藏。备份不含登录信息、视频文件和演示素材。</p>`,
+    <p>整理和书签只保存在本机。同步和回抖音定位都需联网，由你主动发起，不会修改平台收藏。备份不含登录信息、音视频文件和演示素材。</p>`,
     null, '知道了', '<button id="helpDemo">一键试用</button>');
   $('#helpDemo').onclick = async () => {
     await tryDemo();
@@ -891,12 +1045,13 @@ document.addEventListener('error', event => {
   if (event.target.tagName === 'IMG') event.target.hidden = true;
 }, true);
 $('#results').onkeydown = event => {
-  if (['Enter', ' '].includes(event.key) && event.target.classList.contains('item')) {
+  if (['Enter', ' '].includes(event.key) && event.target.matches('.item, .info')) {
     event.preventDefault();
     event.target.click();
   }
 };
 $('#results').onclick = event => {
+  if (event.target.closest('[data-seek]')) return;
   if (event.target.id === 'toText') {
     scope = 'text';
     size = pageSize;

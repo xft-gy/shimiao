@@ -28,3 +28,26 @@ test('全角、标点与大小写', () => {
   assert.equal(findClip({title: '新手 ＡＢＣ-3'}, 'abc3', 'all').label, '标题');
   assert.equal(findClip(item, '  ', 'all').score, 0);
 });
+
+test('章节只在全部和视频内容中命中，保留索引中的秒数', () => {
+  const doc = {title: '夏日旅行', chapters: [{text: '稻田里的风', start: 61.28, end: 103.4}]};
+  assert.equal(findClip(doc, '稻田', 'title'), null);
+  assert.equal(findClip(doc, '稻田', 'note'), null);
+  for (const field of ['text', 'all']) {
+    const hit = findClip(doc, '稻田', field);
+    assert.deepEqual([hit.label, hit.start, hit.end], ['章节', 61.28, 103.4]);
+  }
+});
+
+test('同一查询按书签、时间字幕、章节、普通文稿依次优先', () => {
+  const query = '批量改字幕';
+  const doc = {transcript: query, chapters: [{text: '字幕里的全部替换', start: 0, end: 12}]};
+  const chapter = findClip(doc, query, 'text');
+  assert.deepEqual([chapter.label, chapter.start], ['章节', 0]);
+  doc.chapters[0].text = query;
+  doc.times = [{text: '字幕要怎么全部替换呢', start: 7.01, end: 9.78}];
+  assert.equal(findClip(doc, query, 'text').label, '字幕');
+  doc.meta = {marks: [{id: 'edit', name: query, start: 7, end: 12}]};
+  assert.equal(findClip(doc, query).label, '书签');
+  assert.equal(findClip({transcript: query}, query).start, null);
+});

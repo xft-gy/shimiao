@@ -43,7 +43,7 @@
     <section id="start" hidden>
       <div>
         <h2>从第一条收藏开始</h2>
-        <p>粘贴抖音链接，或导入 CSV、JSON 清单。<br>配上本机视频和时间字幕，搜原话就能跳到那一秒。</p>
+        <p>粘贴抖音链接、导入 CSV 或 JSON，或点「同步抖音」。<br>有章节或时间字幕的作品，可从搜索结果跳回抖音网页。<br>自动定位需安装浏览器组件，无需本机视频。</p>
         <div class="row">
           <button id="paste" class="prime">粘贴链接</button>
           <button id="import">导入清单</button>
@@ -73,7 +73,7 @@
           <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
             <circle cx="10" cy="10" r="7"/><path d="M15 15L22 22"/>
           </svg>
-          <input id="q" type="search" aria-label="查收藏夹" placeholder="查标题、作者、原话或书签" maxlength="150" autocomplete="off">
+          <input id="q" type="search" aria-label="查收藏夹" placeholder="查标题、作者、字幕、章节或书签" maxlength="150" autocomplete="off">
           <kbd>/</kbd>
         </div>
         <div id="fields" role="group" aria-label="搜索范围"></div>
@@ -86,6 +86,7 @@
           <option value="local">有本机视频</option>
           <option value="text">有文字内容</option>
           <option value="time">有时间字幕</option>
+          <option value="chapter">有章节</option>
           <option value="empty">仅收藏信息</option>
           <option value="video">视频</option>
           <option value="other">图文与文章</option>
@@ -102,5 +103,6 @@
   <dialog id="drawer" aria-label="收藏详情"><div id="panel"></div></dialog>
   <dialog id="form" aria-labelledby="formTitle"></dialog>
   <div role="status" id="toast" hidden></div>
+  <div role="status" aria-live="polite" id="player" hidden></div>
 </body>
 </html>

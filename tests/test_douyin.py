@@ -1,6 +1,7 @@
 """合成数据测试，不启动真实浏览器，也不访问网络。"""
 
 import json
+import os
 import sys
 import unittest
 from contextlib import nullcontext
@@ -165,6 +166,7 @@ class BrowserTests(unittest.TestCase):
         api = SimpleNamespace(sync_playwright=lambda: nullcontext(playwright))
         with (
             TemporaryDirectory() as folder,
+            patch.dict(os.environ, {"SHIMIAO_USE_CHROME": ""}),
             patch.dict(sys.modules, {"playwright.sync_api": api}),
             patch.object(douyin.time, "monotonic", lambda: page.seconds),
         ):
