@@ -1,0 +1,923 @@
+'use strict';
+
+const $ = selector => document.querySelector(selector);
+const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({
+  '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+})[c]);
+const at = t => String(Math.floor(t / 60)).padStart(2, '0') + ':' + String(Math.floor(t % 60)).padStart(2, '0');
+
+function clock(t) {
+  const ms = Math.round(t * 1000);
+  return at(ms / 1000) + (ms % 1000 ? '.' + String(ms % 1000).padStart(3, '0').replace(/0+$/, '') : '');
+}
+
+function seconds(input) {
+  const t = input.trim();
+  return /^\d+(?::[0-5]?\d){0,2}(?:\.\d{1,3})?$/.test(t)
+    ? t.split(':').reduce((a, x) => 60 * a + Number(x), 0) : NaN;
+}
+
+const icons = {
+  all: 'M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z',
+  live: 'M5 3h14v18l-7-5-7 5Z',
+  imported: 'M4 15v5h16v-5M12 16V3M7 11l5 5 5-5',
+  pin: 'm12 3 3 6 6 1-4.5 4.5 1 6.5-5.5-3-5.5 3 1-6.5L3 10l6-1Z',
+  seen: 'M21 12a9 9 0 1 1-4-7.5M7 11l5 5L22 5',
+  marks: 'M5 7v14l6-4 6 4V7ZM8 3h12v14',
+  archive: 'M3 5h18v4H3zM5 9v11h14V9M10 13h4',
+  folder: 'M2 5h7l2 2h11v13H2Z',
+  local: 'M2 4h20v13H2ZM8 21h8M12 17v4',
+  demo: 'M8 6l10 6-10 6Z M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0',
+  help: 'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0 M9 9a3 3 0 1 1 4 3l-1 1v1 M12 17h.1',
+  export: 'M4 12v8h16v-8M12 15V3M7 8l5-5 5 5'
+};
+const icon = name => `<svg width="18" height="18" viewBox="0 0 24 24" fill="none"
+  stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"
+  aria-hidden="true"><path d="${icons[name]}"/></svg>`;
+
+const views = {
+  all: ['全部记录', () => true],
+  live: ['抖音同步', d => d.live],
+  imported: ['本地导入', d => d.imported && !d.demo],
+  marks: ['片段书签', d => d.meta.marks?.length],
+  pin: ['稍后看', d => d.meta.pin],
+  seen: ['已看完', d => d.meta.seen],
+  local: ['本机视频', d => d.local],
+  demo: ['演示收藏', d => d.demo],
+  archive: ['归档', d => d.meta.archive]
+};
+const fields = {all: '全部', title: '标题', text: '视频内容', note: '备注与书签', author: '作者'};
+const types = {video: '视频', image: '图文', article: '文章'};
+const dlog = $('#drawer'), form = $('#form'), q = $('#q'), filter = $('#filter');
+const pageSize = 24;
+let data, docs = [], files = {}, state, page = 'all', folder = '', scope = 'all', size = pageSize;
+let batch = false, hits = [], active, clip, stopAt = null;
+let waiting, toastTimer, lastJob = -1;
+const chosen = new Set();
+
+function notify(message) {
+  const toast = $('#toast') || document.createElement('div');
+  toast.id = 'toast';
+  toast.setAttribute('role', 'status');
+  (dlog.open ? dlog : document.body).append(toast);
+  toast.hidden = false;
+  toast.textContent = message;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => toast.hidden = true, 4200);
+}
+
+function errorMessage(error) {
+  const msg = error?.message || '';
+  return !msg || msg === 'Failed to fetch' ? '无法连接本机服务，请重启拾秒后重试。' : msg;
+}
+
+function showError(error) {
+  if (!form.open) return notify(errorMessage(error));
+  const box = $('#formError');
+  box.textContent = errorMessage(error);
+  box.hidden = false;
+  box.scrollIntoView({block: 'nearest'});
+}
+
+window.addEventListener('unhandledrejection', event => {
+  event.preventDefault();
+  showError(event.reason);
+});
+
+async function api(path, body) {
+  const options = {headers: {'X-Shimiao': '1'}, cache: 'no-store'};
+  if (body) {
+    options.method = 'POST';
+    if (body instanceof File) options.body = body;
+    else {
+      options.headers['Content-Type'] = 'application/json';
+      options.body = JSON.stringify(body);
+    }
+  }
+  const response = await fetch(path, options);
+  if (!response.ok) {
+    const failure = await response.json().catch(() => ({}));
+    throw new Error(failure.error || '请求失败，请检查拾秒本机服务。');
+  }
+  return path === '/api/export' ? response.blob() : response.json();
+}
+
+function setState(s) {
+  state = s;
+  for (const d of docs) d.meta = s.by[d.id] || {};
+  if (active) active.meta = s.by[active.id] || {};
+  if (page === 'folder' && !s.folders.includes(folder)) page = 'all';
+  draw();
+}
+
+async function act(action, args = {}) {
+  const ret = await api('/api/update', {action, ...args});
+  if (ret.state) setState(ret.state);
+  return ret;
+}
+
+async function load() {
+  data = await api('/api/list');
+  docs = data.items;
+  files = Object.fromEntries(docs.map(d => [d.id, d]));
+  for (const id of chosen) if (!files[id]) chosen.delete(id);
+  $('#loading').hidden = true;
+  setState(data.state);
+  lastJob = data.job.rev;
+  statusBar(data.job);
+}
+
+function statusBar(job) {
+  clearTimeout(waiting);
+  const box = $('#run');
+  box.hidden = !job.busy && !job.label;
+  box.classList.toggle('error', !!job.error);
+  if (!box.hidden) {
+    box.innerHTML = `<span>${esc(job.label)}</span><div class="grow"></div>
+      ${job.busy ? '<button id="stop">停止</button>' : '<button id="dismiss">知道了</button>'}`;
+    if ($('#stop')) $('#stop').onclick = () => act('cancel');
+    if ($('#dismiss')) $('#dismiss').onclick = () => box.hidden = true;
+  }
+  $('#sync').disabled = job.busy;
+  if (job.busy) waiting = setTimeout(poll, 1400);
+}
+
+async function poll() {
+  const job = await api('/api/job');
+  if (!job.busy && job.rev !== lastJob) await load();
+  else statusBar(job);
+}
+
+async function launch(action, ids = []) {
+  await act(action, {ids});
+  if (dlog.open) dlog.close();
+  clearBatch();
+  await poll();
+}
+
+function pop(title, content, apply, caption = '确定', alt = '') {
+  if (form.open) form.close();
+  form.innerHTML = `<div class="row">
+      <h2 id="formTitle">${esc(title)}</h2><div class="grow"></div>
+      <button class="x" id="xpop" aria-label="关闭">×</button>
+    </div>
+    <div class="formBody">${content}</div>
+    <div id="formError" role="alert" class="error" hidden></div>
+    <div class="row foot">${alt}<div class="grow"></div>
+      <button class="prime" id="apply">${esc(caption)}</button>
+    </div>`;
+  const submit = $('#apply');
+  $('#xpop').onclick = () => form.close();
+  submit.onclick = async () => {
+    $('#formError').hidden = true;
+    submit.disabled = true;
+    try {
+      if (apply) await apply();
+      if (submit === $('#apply')) form.close();
+    } catch (error) {
+      showError(error);
+    } finally {
+      submit.disabled = false;
+    }
+  };
+  form.showModal();
+  form.scrollTop = 0;
+  const input = form.querySelector('input,textarea');
+  if (input && input.type !== 'file') input.focus();
+  if (input && input.tagName === 'INPUT' && input.type === 'text') {
+    input.onkeydown = event => {
+      if (event.key === 'Enter' && !event.isComposing) submit.click();
+    };
+  }
+}
+
+// 只接受完整作品地址。保留作品 ID 的字符串形式，移除分享参数。
+function workUrl(raw) {
+  const match = /^https?:\/\/(?:www\.)?douyin\.com\/(video|note|article)\/(\d{8,22})\/?(?:[?#].*)?$/.exec(raw.trim());
+  return match ? `https://www.douyin.com/${match[1]}/${match[2]}` : '';
+}
+
+async function importItems(text) {
+  if (!text.trim()) throw new Error('请先选择清单或粘贴内容。');
+  const {count} = await act('import', {text});
+  await load();
+  navigate('all');
+  notify(count ? `已处理 ${count} 条记录，重复作品按 ID 合并。` : '已读取备份，文件夹已合并。');
+}
+
+function pasteLinks() {
+  pop('粘贴作品链接', `
+    <label>完整的抖音作品链接，每行一条
+      <textarea id="urls" rows="4" spellcheck="false" placeholder="https://www.douyin.com/video/…"></textarea>
+    </label>
+    <p class="hint">支持视频、图文和文章。短链接请先在浏览器打开，再复制地址栏中的完整链接。</p>
+    <div id="descriptions"></div>`, async () => {
+    const lines = $('#urls').value.split(/\r?\n/);
+    const unique = new Map();
+    lines.forEach((line, index) => {
+      if (!line.trim()) return;
+      const url = workUrl(line);
+      if (!url) throw new Error(`第 ${index + 1} 行需要完整的抖音作品链接，请检查域名和数字 ID。`);
+      const entry = {url};
+      for (const [key, value] of Object.entries(details.get(url) || {})) {
+        if (value.trim()) entry[key] = value.trim();
+      }
+      unique.set(url, entry);
+    });
+    if (!unique.size) throw new Error('请先粘贴作品链接。');
+    await importItems(JSON.stringify([...unique.values()]));
+  }, '添加到本机', '<button id="toFile">导入清单</button>');
+
+  const details = new Map();
+  const section = $('#descriptions');
+  $('#urls').oninput = () => {
+    const urls = [...new Set($('#urls').value.split(/\r?\n/).map(workUrl).filter(Boolean))];
+    section.replaceChildren();
+    if (!urls.length) return;
+    const tip = document.createElement('p');
+    tip.className = 'hint';
+    tip.textContent = `已识别 ${urls.length} 条链接。可选填标题、作者和文字，方便以后搜索。`;
+    section.append(tip);
+    for (const url of urls) {
+      const entry = document.createElement('details');
+      entry.open = urls.length === 1;
+      const obj = details.get(url) || {};
+      details.set(url, obj);
+      const kind = url.includes('/note/') ? '图文' : url.includes('/article/') ? '文章' : '视频';
+      const label = kind + ' · ' + url.split('/').pop();
+      entry.innerHTML = `<summary>${esc(obj.title || label)}</summary>
+        <div class="row">
+          <label>标题<input name="title" maxlength="3000" autocomplete="off" placeholder="给这条收藏起个名字"></label>
+          <label>作者<input name="author" maxlength="160" autocomplete="off" placeholder="作者昵称"></label>
+        </div>
+        <label>文字稿或正文<textarea name="transcript" spellcheck="false" rows="3" placeholder="粘贴可搜索的文字"></textarea></label>`;
+      for (const input of entry.querySelectorAll('[name]')) {
+        input.value = obj[input.name] || '';
+        input.oninput = () => {
+          obj[input.name] = input.value;
+          entry.firstElementChild.textContent = obj.title?.trim() || label;
+        };
+      }
+      section.append(entry);
+    }
+  };
+  $('#toFile').onclick = importFile;
+}
+
+function importFile() {
+  pop('导入收藏清单', `
+    <label>选择 UTF-8 编码的 CSV 或 JSON 文件
+      <input type="file" id="listFile" accept=".csv,.json,text/csv,application/json">
+    </label>
+    <label>也可直接粘贴清单内容
+      <textarea id="rawList" rows="4" spellcheck="false" placeholder="id,title,author,url,kind,transcript"></textarea>
+    </label>
+    <p class="hint">每条提供完整的抖音作品链接或纯数字 ID。JSON 中请用字符串保存 ID，表格中请把 ID 列设为文本，避免长数字丢失精度。</p>
+    <details>
+      <summary>查看字段与示例</summary>
+      <p>CSV 第一行写字段名，JSON 使用对象数组。标题 title、作者 author、正文 transcript 均可省略。kind 可填 video、image 或 article，分别表示视频、图文或文章。</p>
+      <b>CSV</b>
+      <pre>url,title,author
+https://www.douyin.com/video/1000000000000000001,春日散步,小禾</pre>
+      <b>JSON</b>
+      <pre>[{
+  "id": "1000000000000000001",
+  "title": "春日散步",
+  "kind": "video",
+  "transcript": "今天去河边散步。"
+}]</pre>
+      <p class="hint">示例数字为占位符，请换成实际作品 ID。</p>
+    </details>
+    <p class="hint">此处也能恢复拾秒的 JSON 备份。已有备注、整理信息和时间字幕优先保留。</p>`,
+    async () => {
+      const file = $('#listFile').files[0];
+      let raw = $('#rawList').value;
+      if (file) {
+        try {
+          raw = new TextDecoder('utf-8', {fatal: true}).decode(await file.arrayBuffer());
+        } catch {
+          throw new Error('无法按 UTF-8 读取文件，请检查编码后重试。');
+        }
+      }
+      await importItems(raw);
+    }, '导入到本机', '<button id="toPaste">改用链接</button>');
+  $('#toPaste').onclick = pasteLinks;
+  $('#listFile').onchange = () => {
+    if ($('#listFile').files.length) $('#rawList').value = '';
+  };
+  $('#rawList').oninput = () => $('#listFile').value = '';
+}
+
+async function tryDemo() {
+  if (!docs.some(d => d.demo && !d.meta.archive)) {
+    await act('demo');
+    await load();
+  }
+  navigate('demo');
+  q.value = '批量改字幕';
+  scope = 'text';
+  draw();
+}
+
+function exportBackup() {
+  pop('导出 JSON 备份', `
+    <p>备份包含收藏清单、正文、时间字幕、文件夹、备注、标签和书签。请妥善保管这个文件。</p>
+    <p>登录信息、视频文件和演示素材不会导出。换电脑后可从「导入清单」恢复，再关联原视频。</p>`, async () => {
+    const blob = await api('/api/export');
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(blob);
+    link.download = '拾秒备份-' + new Date().toISOString().slice(0, 10) + '.json';
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+  }, '下载备份');
+}
+
+function clearBatch() {
+  batch = false;
+  chosen.clear();
+  draw();
+}
+
+function navigate(view, which = '') {
+  $('#toast').hidden = true;
+  page = view;
+  folder = which;
+  q.value = '';
+  scope = 'all';
+  filter.value = '';
+  size = pageSize;
+  clearBatch();
+  closeMenu();
+  window.scrollTo(0, 0);
+}
+
+function folders(selected = '') {
+  return '<option value="">未分组</option>' + state.folders.map(x =>
+    `<option value="${esc(x)}" ${x === selected ? 'selected' : ''}>${esc(x)}</option>`
+  ).join('');
+}
+
+function folderAction(old = '', callback) {
+  pop(old ? '编辑文件夹' : '新建文件夹',
+    `<input id="foldName" aria-label="文件夹名称" maxlength="45" placeholder="文件夹名称" value="${esc(old)}">`,
+    async () => {
+      const value = $('#foldName').value.trim();
+      const moving = page === 'folder' && folder === old;
+      await act(old ? 'rename' : 'new', {old, value});
+      if (moving) navigate('folder', value);
+      if (callback) callback(value);
+    }, '保存', old ? '<button class="alert" id="deleteFold">删除文件夹</button>' : '');
+  if (old) $('#deleteFold').onclick = () => pop('删除文件夹？',
+    '作品会回到未分组。视频、笔记和抖音收藏都会保留。', () => act('remove', {old}), '确认删除');
+}
+
+function side() {
+  const visible = docs.filter(d => !d.meta.archive);
+  const counts = new Map();
+  for (const d of visible) {
+    const key = d.meta.folder;
+    counts.set(key, (counts.get(key) || 0) + 1);
+  }
+  $('#views').innerHTML = Object.entries(views).map(([key, [name, fn]]) => {
+    const count = key === 'archive' ? docs.length - visible.length : visible.filter(fn).length;
+    if (key === 'demo' && !count && page !== key) return '';
+    return `<button class="${page === key ? 'on' : ''}" data-view="${key}">
+        ${icon(key)}${name}<b>${count}</b>
+      </button>`;
+  }).join('');
+  $('#folders').innerHTML = state.folders.map((name, i) => `
+    <div class="fold ${page === 'folder' && folder === name ? 'on' : ''}">
+      <button data-folder="${i}">${icon('folder')}<span>${esc(name)}</span><b>${counts.get(name) || 0}</b></button>
+      <button title="编辑文件夹" aria-label="编辑 ${esc(name)}" data-edit="${i}">···</button>
+    </div>`).join('') || '<div class="hint">点 ＋ 新建文件夹</div>';
+}
+
+function selectedView(d) {
+  if (d.meta.archive && page !== 'archive') return false;
+  return page === 'folder' ? d.meta.folder === folder : views[page][1](d);
+}
+
+function filterOK(d) {
+  return {
+    local: d.local, text: d.hasText, time: d.times.length, empty: !d.hasText, video: d.kind === 'video',
+    other: d.kind !== 'video', fresh: !d.meta.seen, '': true
+  }[filter.value];
+}
+
+function draw() {
+  if (!data) return;
+  side();
+  const group = docs.filter(selectedView);
+  $('#heading').textContent = page === 'folder' ? folder : views[page][0];
+  $('#badge').textContent = group.length;
+  const empty = !docs.length && page === 'all';
+  $('#start').hidden = !empty;
+  $('#library').hidden = empty;
+  $('#add').hidden = empty;
+  $('#export').disabled = !docs.some(d => !d.demo) && !state.folders.length;
+  if (empty) {
+    $('#notice').textContent = '数据保存在本机。离线导入无需登录，也无需安装扩展。';
+    return;
+  }
+
+  const syncDate = data.at ? String(data.at).slice(0, 16).replace('T', ' ') : '';
+  const hints = {
+    live: syncDate ? '上次同步 ' + syncDate : '上次成功读取的抖音收藏',
+    imported: '由链接或清单导入，也可同时出现在抖音同步中',
+    demo: '虚构演示，点击时间即可播放对应片段',
+    archive: '归档只影响本机视图，抖音收藏保持原样',
+    all: '本机保存，已归档的作品单独显示'
+  };
+  $('#notice').textContent = [
+    group.filter(d => d.hasText).length + ' 条有文字',
+    group.filter(d => d.times.length).length + ' 条有时间字幕',
+    hints[page] || '整理结果仅保存在本机'
+  ].join('　·　');
+  $('#fields').innerHTML = Object.entries(fields).map(([key, name]) =>
+    `<button data-field="${key}" aria-pressed="${scope === key}" class="${scope === key ? 'on' : ''}">${name}</button>`
+  ).join('');
+
+  const term = q.value.trim();
+  hits = [];
+  for (const d of group) {
+    if (!filterOK(d)) continue;
+    const hit = findClip(d, term, scope);
+    if (!hit) continue;
+    if (!term && page === 'marks' && d.meta.marks?.length) {
+      const m = d.meta.marks[0];
+      Object.assign(hit, {label: '书签', excerpt: m.name, start: m.start, end: m.end, mark: m.id});
+    }
+    hits.push({d, hit});
+  }
+  if (term) hits.sort((a, b) => b.hit.score - a.hit.score);
+  $('#nfound').textContent = (term ? '找到 ' : '共 ') + hits.length + ' 条';
+  $('#actions').hidden = !batch;
+  $('#batch').textContent = batch ? '退出批量' : '批量整理';
+  if (batch) $('#actions').innerHTML = `
+    <b>已选 ${chosen.size} 条</b>
+    <button data-b="visible">选中已显示的作品</button><button data-b="none">清空</button>
+    <button data-b="folder">移到文件夹</button><button data-b="pin">稍后看</button>
+    <button data-b="seen">已看完</button><button data-b="archive">${page === 'archive' ? '恢复' : '归档'}</button>
+    <button data-b="asr">生成时间字幕</button>`;
+  $('#results').innerHTML = hits.slice(0, size).map(card).join('') || noResults(term);
+  const remaining = hits.length - size;
+  $('#more').innerHTML = remaining > 0 ? `<button>再显示 ${Math.min(pageSize, remaining)} 条</button>` : '';
+}
+
+function noResults(term) {
+  const messages = {
+    live: '点击「同步抖音」查看登录与只读同步说明。',
+    imported: '点击「添加收藏」，粘贴完整作品链接或导入清单。',
+    marks: '打开本机视频，用「夹个书签」保存想回看的片段。',
+    local: '打开视频收藏，点击「关联本机 MP4」添加已有原片。',
+    archive: '已归档的作品会留在这里，随时可以恢复。',
+    folder: '打开作品选择文件夹，或在「全部记录」中批量整理。',
+    all: '可以在「归档」里恢复作品，或重新添加收藏。'
+  };
+  let body = messages[page] || '打开作品，在详情里标记状态。';
+  if (term || filter.value) {
+    body = scope === 'text' ? '仅搜索已保存的文字和字幕。' : '可以换个词，或清空当前筛选。';
+    body += '<div class="row">';
+    if (term && scope === 'title') body += '<button id="toText" class="prime">改查视频内容</button>';
+    body += '<button id="reset">清空筛选</button></div>';
+  }
+  return `<div class="empty"><b>${term ? '没有匹配的收藏' : '这里暂时没有作品'}</b>${body}</div>`;
+}
+
+function highlight(source) {
+  const plain = String(source ?? ''), term = q.value.trim();
+  if (!term) return esc(plain);
+  const words = term.split(/\s+/).map(w => w.replace(/[.*+?^{}$()|[\]\\]/g, '\\$&'));
+  return plain.split(new RegExp('(' + words.join('|') + ')', 'gi')).map((p, i) =>
+    i % 2 ? '<mark>' + esc(p) + '</mark>' : esc(p)).join('');
+}
+
+function card({d, hit}) {
+  const m = d.meta;
+  const pill = (s, c = '') => `<span class="pill ${c}">${esc(s)}</span>`;
+  const title = d.title.split(/\s+#/)[0].trim() || d.title;
+  const tile = d.demo ? $('#start svg').outerHTML
+    : '<strong>' + esc([...(d.author || types[d.kind]).trim()].slice(0, 2).join('')) + '</strong>';
+  const note = hit.excerpt ? `<p>${pill(hit.label)} ${highlight(hit.excerpt)}</p>`
+    : m.note ? `<p>${esc(m.note.slice(0, 100))}</p>` : '';
+  const selected = chosen.has(d.id);
+  const timing = hit.start == null ? '' : `<span class="play">${d.local ? '▶ ' : ''}${at(hit.start)}</span>`;
+  return `<div role="${batch ? 'checkbox' : 'button'}" tabindex="0"
+      ${batch ? 'aria-checked="' + selected + '"' : ''}
+      class="item ${selected ? 'selected' : ''}" data-key="${esc(d.id)}">
+    ${batch ? '<span aria-hidden="true" class="check">' + (selected ? '✓' : '') + '</span>' : ''}
+    <div class="tile ${d.demo ? 'demoTile' : 'hue' + Number(d.id.slice(-3)) % 5}">${tile}
+      ${d.local && data.features.thumb ? `<img alt="" loading="lazy" src="/thumb/${esc(d.id)}">` : ''}
+      ${d.duration > 0 ? `<span class="duration">${at(d.duration)}</span>` : ''}
+    </div>
+    <div class="info">
+      <div class="title">${highlight(title.slice(0, 160))}</div>
+      <div class="meta">
+        ${d.demo ? pill('虚构演示', 'gold') : ''}
+        ${d.author ? `<span>${esc(d.author)}</span>` : ''}
+        <span>${types[d.kind]}</span>
+        ${d.times.length ? pill('时间字幕') : d.hasText ? pill('可查正文') : '<span>仅清单</span>'}
+        ${m.folder ? pill(m.folder, 'gold') : ''}
+        ${m.marks?.length ? pill(m.marks.length + ' 枚书签', 'gold') : ''}
+        ${m.pin ? pill('稍后看') : ''}${m.seen ? pill('已看完') : ''}
+        ${(m.tags || []).map(t => `<span>#${esc(t)}</span>`).join('')}
+      </div>
+      ${note}
+    </div>
+    ${batch ? '' : timing || '<span class="arrow">›</span>'}
+    </div>`;
+}
+
+$('#actions').onclick = async event => {
+  const op = event.target.dataset.b;
+  if (!op) return;
+  if (op === 'visible') {
+    hits.slice(0, size).forEach(x => chosen.add(x.d.id));
+    return draw();
+  }
+  if (op === 'none') {
+    chosen.clear();
+    return draw();
+  }
+  const ids = [...chosen];
+  if (!ids.length) return notify('请先选择作品');
+  if (op === 'folder') {
+    return pop('移到本机文件夹', `
+      <label>已有文件夹<select id="batchfolder">${folders()}</select></label>
+      <label>或新建文件夹<input id="batchcreate" maxlength="45" placeholder="文件夹名称"></label>`, async () => {
+      const name = $('#batchcreate').value.trim();
+      if (name) await act('new', {value: name});
+      await act('folder', {ids, value: name || $('#batchfolder').value});
+      clearBatch();
+      notify(`已整理 ${ids.length} 条收藏`);
+    });
+  }
+  if (op === 'asr') return askAsr(ids);
+  await act(op, {ids, on: page !== 'archive' || op !== 'archive'});
+  clearBatch();
+  notify(`已更新 ${ids.length} 条本机记录`);
+};
+
+function jump(start, end) {
+  const v = $('#movie');
+  if (!v || start == null) return;
+  stopAt = end;
+  const go = () => {
+    if (!v.isConnected) return;
+    if (start >= v.duration) return notify('片段时间超过视频长度，请核对原片。');
+    v.currentTime = start;
+    v.play().catch(() => {});
+    v.scrollIntoView({block: 'nearest'});
+  };
+  if (v.readyState >= 1) go();
+  else v.addEventListener('loadedmetadata', go, {once: true});
+}
+
+function markForm(m = null) {
+  const v = $('#movie');
+  if (!v) return;
+  if (!m && clip.start == null && v.readyState < 1) return notify('正在读取视频，请稍候');
+  const pos = v.currentTime;
+  const useClip = clip.start != null && pos >= clip.start - .5 && pos <= clip.end + .65;
+  const duration = v.duration || active.duration;
+  const start = m?.start ?? (useClip ? clip.start : Math.max(0, Math.min(pos, duration - .1)));
+  const end = m?.end ?? (useClip ? Math.min(clip.end, duration) : Math.min(start + 15, duration));
+  v.pause();
+  pop(m ? '编辑书签' : '夹个书签', `
+    <label>下次会拿什么词查它？
+      <input id="markname" maxlength="120" placeholder="给片段起个名字" value="${esc(m?.name || q.value.trim())}">
+    </label>
+    <div class="row">
+      <label>从<input id="begin" value="${clock(start)}"></label>
+      <label>到<input id="end" value="${clock(end)}"></label>
+    </div>
+    <div class="hint">填写分秒或总秒数，可带小数。书签只记录时间和名字，保留完整视频。</div>`, async () => {
+    const a = seconds($('#begin').value), b = seconds($('#end').value);
+    if (!Number.isFinite(a) || !Number.isFinite(b) || a < 0 || b <= a || b > active.duration + .1) {
+      throw new Error('请检查片段的起止时间');
+    }
+    await act('mark', {ids: [active.id], start: a, end: b, name: $('#markname').value, mark: m?.id});
+    refreshMarks();
+    notify('书签已保存');
+  }, '保存书签', m ? '<button id="delmark" class="alert">删除书签</button>' : '');
+  if (m) $('#delmark').onclick = () => pop('删除这枚书签？', '视频和其他笔记都会保留。', async () => {
+    await act('unmark', {ids: [active.id], mark: m.id});
+    refreshMarks();
+  }, '删除');
+}
+
+function refreshMarks() {
+  const list = $('#marks');
+  if (!list) return;
+  list.innerHTML = (active.meta.marks || []).map(m => `<div class="row">
+    <button class="play" data-mark="${esc(m.id)}">${active.local ? '▶　' : ''}${at(m.start)} – ${at(m.end)}　${esc(m.name)}</button>
+    ${active.local ? `<button data-rename="${esc(m.id)}">编辑</button>` : ''}
+    </div>`).join('') || '<span class="hint">暂停在想记住的位置，再点「夹个书签」。</span>';
+  list.onclick = event => {
+    const id = event.target.dataset.mark || event.target.dataset.rename;
+    const m = active.meta.marks?.find(z => z.id === id);
+    if (!m) return;
+    if (!active.local) return notify('关联本机 MP4 后即可播放或编辑书签。');
+    if (event.target.dataset.rename) markForm(m);
+    else {
+      clip = m;
+      jump(m.start, m.end);
+    }
+  };
+}
+
+function tlist() {
+  const list = $('#segments');
+  const word = $('#inside').value.toLowerCase().trim();
+  list.innerHTML = active.times.map((t, i) => t.text.toLowerCase().includes(word)
+    ? `<button data-index="${i}"><b>${at(t.start)}</b>${esc(t.text)}</button>` : ''
+  ).join('') || '没找到这句原话。';
+  list.onclick = event => {
+    const b = event.target.closest('button');
+    if (!b) return;
+    if (!active.local) return notify('关联本机 MP4 后即可定位播放。');
+    clip = active.times[b.dataset.index];
+    jump(clip.start, clip.end);
+  };
+}
+
+function mediaControls(d) {
+  if (d.kind !== 'video') return '';
+  const message = d.local
+    ? (d.full ? '本机视频和时间字幕已就绪。' : '关联已有的 SRT 或 VTT，或用本机语音模型生成时间字幕。')
+    : '关联同一作品的 MP4 和时间字幕，即可从搜索结果跳到对应片段。';
+  return `<div class="group">
+    <h3>视频与文字</h3>
+    <p class="hint">${message}</p>
+    <div class="row">
+      ${!d.local ? '<button id="pair">关联本机 MP4</button><input type="file" id="movieInput" accept=".mp4" hidden>' : ''}
+      ${!d.full ? '<button id="sub">关联字幕</button><input type="file" id="subInput" accept=".srt,.vtt" hidden>' : ''}
+      ${d.local && !d.full ? '<button id="asr">生成时间字幕</button>' : ''}
+    </div>
+    </div>`;
+}
+
+function detail(d, h) {
+  active = d;
+  clip = h;
+  stopAt = null;
+  const m = d.meta;
+  const labels = {pin: ['稍后看', '移出稍后看'], seen: ['标为已看完', '标为未看'], archive: ['归档', '移出归档']};
+  const url = !d.demo && d.url && workUrl(d.url);
+  const source = d.demo ? '虚构演示' : [d.live && '抖音同步', d.imported && '本地导入'].filter(Boolean).join('、') || '历史同步';
+  const lead = [d.author, source, d.category].filter(Boolean).join('　·　');
+  $('#panel').innerHTML = `<div class="phead">
+      <strong>收藏详情</strong><div class="grow"></div>
+      ${url ? `<a class="btn" target="_blank" rel="noreferrer noopener" href="${esc(url)}">抖音原作 ↗</a>` : ''}
+      <button class="x" id="close" aria-label="关闭">×</button>
+    </div>
+    <h2>${esc(d.title.slice(0, 170))}</h2><span class="hint">${esc(lead)}</span>
+    ${d.local ? `<video id="movie" controls preload="metadata" playsinline src="/video/${esc(d.id)}"></video>` : ''}
+    ${h.excerpt ? `<div class="box">
+      ${h.start != null ? `<b>${at(h.start)} – ${at(h.end)}　${esc(h.label)}</b><br>` : ''}
+      ${highlight(h.excerpt)}</div>` : ''}
+    <div class="row options">
+      ${d.local ? '<button class="prime" id="mark">＋ 夹个书签</button>' : ''}
+      ${Object.keys(labels).map(k => `<button id="${k}">${labels[k][+!!m[k]]}</button>`).join('')}
+    </div>
+    ${d.local || m.marks?.length ? '<h3>片段书签</h3><div class="marks" id="marks"></div>' : ''}
+    ${mediaControls(d)}
+    ${d.times.length ? `<details id="timeDetail"><summary>时间字幕 · ${d.times.length} 段</summary>
+      <p><input type="search" placeholder="在这条视频里查原话" id="inside" aria-label="查原话"></p>
+      <div class="transcript" id="segments"></div></details>` : ''}
+    ${d.transcript ? `<details><summary>已保存的文字</summary><p class="transcript">${esc(d.transcript)}</p></details>` : ''}
+    ${d.title.length > 170 ? `<details><summary>展开完整标题</summary><p>${esc(d.title)}</p></details>` : ''}
+    <div class="group">
+      <h3>本机整理</h3>
+      <div class="row">
+        <label>文件夹<select id="assign">${folders(m.folder)}</select></label>
+        <button id="addFold">＋ 新建</button>
+      </div>
+      <label>标签<input id="tags" maxlength="500" placeholder="用逗号隔开" value="${esc((m.tags || []).join('，'))}"></label>
+      <label>备注<textarea id="note" maxlength="2000" rows="3" placeholder="为什么存下这条？">${esc(m.note)}</textarea></label>
+      <div class="row">
+        <button id="save" class="prime">保存整理</button><span class="tip" role="status" id="tip"></span>
+      </div>
+    </div>`;
+  if (!dlog.open) dlog.showModal();
+  dlog.scrollTop = 0;
+  $('#close').onclick = () => dlog.close();
+  for (const k of Object.keys(labels)) {
+    const button = $('#' + k);
+    button.onclick = async () => {
+      const on = !d.meta[k];
+      await act(k, {ids: [d.id], on});
+      button.textContent = labels[k][+on];
+      notify('本机状态已更新');
+    };
+  }
+  $('#addFold').onclick = () => folderAction('', value => {
+    $('#assign').innerHTML = folders(value);
+    $('#tip').textContent = '选择后请保存整理';
+  });
+  $('#save').onclick = async () => {
+    await act('edit', {ids: [d.id], value: $('#assign').value, note: $('#note').value, tags: $('#tags').value});
+    $('#tip').textContent = '已保存在本机';
+  };
+  for (const node of ['#assign', '#tags', '#note']) $(node).oninput = () => $('#tip').textContent = '未保存';
+  refreshMarks();
+  if (d.local) {
+    const v = $('#movie');
+    v.ontimeupdate = () => {
+      if (stopAt != null && v.currentTime >= stopAt) {
+        v.pause();
+        stopAt = null;
+      }
+    };
+    v.onerror = () => notify('当前浏览器无法播放此视频，请检查 MP4 编码。');
+    $('#mark').onclick = () => markForm();
+    if (h.start != null) jump(h.start, h.end);
+  }
+  if ($('#inside')) {
+    $('#inside').oninput = tlist;
+    $('#timeDetail').ontoggle = () => {
+      if ($('#timeDetail')?.open) tlist();
+    };
+  }
+  if ($('#asr')) $('#asr').onclick = () => askAsr([d.id]);
+  function pair(btn, field, type) {
+    if (!$(btn)) return;
+    $(btn).onclick = () => {
+      $(field).value = '';
+      $(field).click();
+    };
+    $(field).onchange = () => {
+      const file = $(field).files[0];
+      if (!file) return;
+      const content = type === 'movie' ? '视频副本' : '时间与字幕文字';
+      pop('关联到这条收藏？', `将「${esc(file.name)}」的${content}保存在本机。请核对是否为同一作品。`, async () => {
+        const draft = [$('#assign').value, $('#tags').value, $('#note').value, $('#tip').textContent];
+        await api('/api/attach/' + type + '/' + d.id, file);
+        await load();
+        if (dlog.open && active === d) {
+          detail(files[d.id], h);
+          [$('#assign').value, $('#tags').value, $('#note').value, $('#tip').textContent] = draft;
+        }
+        notify('已关联');
+      }, '确认关联');
+    };
+  }
+  pair('#sub', '#subInput', 'sub');
+  pair('#pair', '#movieInput', 'movie');
+}
+
+dlog.onclose = () => {
+  if (dlog.open) return;
+  $('#movie')?.pause();
+  if (dlog.contains($('#toast'))) document.body.append($('#toast'));
+  $('#panel').replaceChildren();
+  active = null;
+};
+
+function askAsr(ids) {
+  ids = ids.filter(i => files[i].local && !files[i].full);
+  if (!ids.length) return notify('请选择已关联本机视频且没有时间字幕的作品。');
+  if (!data.features.asr) {
+    return pop('启用本机转写', `
+      <p>在启动拾秒的 Python 环境中安装转写依赖。</p>
+      <pre>python -m pip install faster-whisper zhconv</pre>
+      <p>准备好本地 faster-whisper 模型目录，将环境变量 <code>SHIMIAO_MODEL</code> 设为这个目录的完整路径，重启拾秒。</p>
+      <p class="hint">也可直接关联 UTF-8 编码的 SRT 或 VTT 字幕，无需模型。</p>`, null, '知道了');
+  }
+  pop('在本机生成时间字幕？',
+    `将依次处理 ${ids.length} 条视频，可能需要几分钟。视频保留在本机。自动转写可能听错，请对照原片核实。`,
+    () => launch('asr', ids), '开始转写');
+}
+
+function sync() {
+  const scope = `<p>仅在你主动同步时读取当前账号的收藏清单。不会下载整库视频，也不会增删或修改抖音收藏。</p>`;
+  if (!data.features.sync) {
+    return pop('启用只读同步', scope + `
+      <p>在启动拾秒的 Python 环境中安装 Playwright 和 Chromium，然后重启拾秒。</p>
+      <pre>python -m pip install playwright
+python -m playwright install chromium</pre>
+      <p class="hint">也可以直接粘贴链接或导入清单，离线使用无需安装这些组件。</p>`, null, '知道了');
+  }
+  pop('只读同步抖音收藏', scope + `
+    <p>请在独立浏览器窗口中登录抖音并进入收藏页，等待清单读取完成。登录状态保存在本机。</p>
+    <p class="hint">「抖音同步」仅显示上次成功读取的收藏。之后未再出现的作品保留在「全部记录」。</p>
+    <details><summary>如果浏览器无法启动</summary>
+      <p>在运行拾秒的 Python 环境中安装 Chromium，再重启拾秒。</p>
+      <pre>python -m playwright install chromium</pre>
+    </details>`, () => launch('sync'), '开始同步');
+}
+
+function help() {
+  pop('拾秒怎么用', `
+    <b>添加收藏</b>
+    <p>粘贴完整的抖音作品链接，或导入 UTF-8 编码的 CSV、JSON 清单。两种方式都能离线使用。链接只保存你提供的信息，标题和作者可以手动填。</p>
+    <b>找回一句话</b>
+    <p>有文字稿、正文或字幕的作品可以查「视频内容」。关联本机 MP4 和时间字幕后，点击搜索结果就能定位播放。字幕可导入 SRT、VTT，也可用本机模型生成。</p>
+    <b>整理与回看</b>
+    <p>打开作品后，选择文件夹、填标签、写备注，再点「保存整理」。暂停播放后可给片段夹书签，下次搜书签名即可找到。归档的作品单独显示。</p>
+    <b>数据范围</b>
+    <p>整理和书签都只保存在本机。「抖音同步」可选，仅在你发起时读取收藏清单，不会修改抖音收藏。备份不含登录信息、视频文件和演示素材。</p>`,
+    null, '知道了', '<button id="helpDemo">一键试用</button>');
+  $('#helpDemo').onclick = async () => {
+    await tryDemo();
+    form.close();
+  };
+}
+
+function closeMenu() {
+  document.body.classList.remove('menu');
+  $('#hamb').setAttribute('aria-expanded', 'false');
+}
+
+$('#views').onclick = event => {
+  const btn = event.target.closest('[data-view]');
+  if (btn) navigate(btn.dataset.view);
+};
+$('#folders').onclick = event => {
+  const btn = event.target.closest('button');
+  if (!btn) return;
+  if (btn.hasAttribute('data-edit')) folderAction(state.folders[btn.dataset.edit]);
+  else navigate('folder', state.folders[btn.dataset.folder]);
+};
+$('#new').onclick = () => folderAction();
+$('#add').onclick = $('#paste').onclick = pasteLinks;
+$('#import').onclick = importFile;
+$('#sync').onclick = sync;
+$('#demo').onclick = tryDemo;
+$('#export').onclick = exportBackup;
+$('#help').onclick = help;
+for (const id of ['help', 'export']) $('#' + id).insertAdjacentHTML('afterbegin', icon(id));
+$('#hideSide').onclick = $('#shade').onclick = closeMenu;
+$('#hamb').onclick = () => {
+  document.body.classList.add('menu');
+  $('#hamb').setAttribute('aria-expanded', 'true');
+  $('#hideSide').focus();
+};
+$('#more').onclick = () => {
+  size += pageSize;
+  draw();
+};
+$('#fields').onclick = event => {
+  if (!event.target.dataset.field) return;
+  scope = event.target.dataset.field;
+  size = pageSize;
+  draw();
+};
+$('#batch').onclick = () => {
+  batch = !batch;
+  chosen.clear();
+  draw();
+};
+filter.onchange = () => {
+  size = pageSize;
+  draw();
+};
+
+let debounce;
+q.oninput = () => {
+  size = pageSize;
+  clearTimeout(debounce);
+  debounce = setTimeout(draw, 125);
+};
+document.onkeydown = event => {
+  if (dlog.open || form.open) return;
+  if (event.key === 'Escape') closeMenu();
+  if (event.key === '/' && document.activeElement !== q && !$('#library').hidden) {
+    event.preventDefault();
+    q.focus();
+  }
+};
+document.addEventListener('error', event => {
+  if (event.target.tagName === 'IMG') event.target.hidden = true;
+}, true);
+$('#results').onkeydown = event => {
+  if (['Enter', ' '].includes(event.key) && event.target.classList.contains('item')) {
+    event.preventDefault();
+    event.target.click();
+  }
+};
+$('#results').onclick = event => {
+  if (event.target.id === 'toText') {
+    scope = 'text';
+    size = pageSize;
+    return draw();
+  }
+  if (event.target.id === 'reset') return navigate(page, folder);
+  const el = event.target.closest('.item');
+  if (!el) return;
+  const key = el.dataset.key;
+  if (batch) {
+    if (chosen.has(key)) chosen.delete(key);
+    else chosen.add(key);
+    draw();
+    if (event.detail === 0) $('[data-key="' + key + '"]')?.focus();
+    return;
+  }
+  const row = hits.find(x => x.d.id === key);
+  detail(row.d, row.hit);
+};
+
+load().catch(error => {
+  $('#loading').textContent = errorMessage(error);
+  for (const id of ['add', 'sync', 'new', 'export', 'help']) $('#' + id).disabled = true;
+});

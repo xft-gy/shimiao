@@ -1,0 +1,23 @@
+# local user data
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+.env*
+*.local
+.cache/
+.ruff_cache/
+data/
+state/
+profiles/
+douyin-profile/
+paired/
+thumbs/
+captions/
+private/
+*.sqlite*
+*.log
+*.zip
+*.mp4
+!demo/clip.mp4
+shimiao-demo.html

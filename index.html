@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>拾秒 · 我的抖音收藏</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/style.css">
+  <script src="/search.js" defer></script>
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <aside id="side">
+    <div class="brand">
+      <svg viewBox="0 0 32 39" width="30" height="38" fill="none" aria-hidden="true">
+        <path d="M2 5Q2 2 6 2H26Q30 2 30 6V36L16 27 2 36Z" fill="#ffcb59"/>
+        <path d="M11 9L23 16 11 23Z" fill="#183431"/>
+      </svg>
+      拾秒<span>本机版</span>
+    </div>
+    <button class="x" id="hideSide" aria-label="关闭侧栏">×</button>
+    <nav id="views" aria-label="收藏视图"></nav>
+    <div class="cap">我的文件夹<button id="new" title="新建文件夹" aria-label="新建文件夹">＋</button></div>
+    <nav id="folders" aria-label="我的文件夹"></nav>
+    <div class="bottom">
+      <button id="export">导出 JSON 备份</button>
+      <button id="help">使用说明</button>
+    </div>
+  </aside>
+  <div id="shade"></div>
+  <main>
+    <header>
+      <button id="hamb" aria-label="打开侧栏" aria-controls="side">☰</button>
+      <h1 id="heading">全部记录</h1>
+      <span id="badge"></span>
+      <div class="grow"></div>
+      <button id="sync">同步抖音</button>
+      <button class="prime" id="add">＋ 添加收藏</button>
+    </header>
+    <div id="notice"></div>
+    <div id="run" role="status" hidden></div>
+
+    <section id="start" hidden>
+      <div>
+        <h2>从第一条收藏开始</h2>
+        <p>粘贴抖音链接，或导入 CSV、JSON 清单。<br>配上本机视频和时间字幕，搜原话就能跳到那一秒。</p>
+        <div class="row">
+          <button id="paste" class="prime">粘贴链接</button>
+          <button id="import">导入清单</button>
+        </div>
+      </div>
+      <svg viewBox="0 0 236 158" fill="none" aria-hidden="true">
+        <rect x="54" y="7" width="161" height="115" rx="14" transform="rotate(8 54 7)" fill="#c7e5d7"/>
+        <rect x="26" y="28" width="165" height="117" rx="14" fill="#163d38"/>
+        <rect x="39" y="41" width="139" height="75" rx="7" fill="#246156"/>
+        <path d="M39 107L74 71Q79 66 84 71L110 95L129 81Q134 77 139 81L178 107V109Q178 116 171 116H46Q39 116 39 109Z" fill="#388372"/>
+        <path d="M99 63L122 78L99 93Z" fill="#fff"/>
+        <path d="M43 130H174" stroke="#5c857a" stroke-width="4" stroke-linecap="round"/>
+        <path d="M43 130H79" stroke="#ffcb59" stroke-width="4" stroke-linecap="round"/>
+        <circle cx="79" cy="130" r="5" fill="#ffcb59"/>
+        <path d="M146 28H176V73L161 63L146 73Z" fill="#ffcb59"/>
+        <path d="M21 4V24M11 14H31M211 97V109M205 103H217" stroke="#d8a53a" stroke-width="4" stroke-linecap="round"/>
+      </svg>
+      <div class="try">
+        <button id="demo">一键试用</button>
+        <span>用虚构收藏试搜「批量改字幕」，无需登录。</span>
+      </div>
+    </section>
+
+    <div id="library" hidden>
+      <section id="hero">
+        <div id="query">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <circle cx="10" cy="10" r="7"/><path d="M15 15L22 22"/>
+          </svg>
+          <input id="q" type="search" aria-label="查收藏夹" placeholder="查标题、作者、原话或书签" maxlength="150" autocomplete="off">
+          <kbd>/</kbd>
+        </div>
+        <div id="fields" role="group" aria-label="搜索范围"></div>
+      </section>
+      <div class="bar">
+        <div id="nfound" role="status"></div>
+        <div class="grow"></div>
+        <select id="filter" aria-label="内容筛选">
+          <option value="">全部类型</option>
+          <option value="local">有本机视频</option>
+          <option value="text">有文字内容</option>
+          <option value="time">有时间字幕</option>
+          <option value="empty">仅收藏信息</option>
+          <option value="video">视频</option>
+          <option value="other">图文与文章</option>
+          <option value="fresh">还没看完</option>
+        </select>
+        <button id="batch">批量整理</button>
+      </div>
+      <div id="actions" hidden></div>
+      <div id="results"></div>
+      <div id="more"></div>
+    </div>
+    <div class="empty" id="loading" role="status">正在读取收藏…</div>
+  </main>
+  <dialog id="drawer" aria-label="收藏详情"><div id="panel"></div></dialog>
+  <dialog id="form" aria-labelledby="formTitle"></dialog>
+  <div role="status" id="toast" hidden></div>
+</body>
+</html>
