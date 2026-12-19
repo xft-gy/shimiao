@@ -51,6 +51,8 @@ class PolicyTests(unittest.TestCase):
                 "plainOnly": 1,
                 "metadataOnly": 1,
                 "localReady": 2,
+                "screenOnly": 0,
+                "gaps": dict(track=0, combined=0, blocked=0, silent=0, other=3),
             },
         )
 
@@ -150,6 +152,65 @@ class AutoPlanTests(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content, encoding="utf8")
         return path
+
+    def test_one_time_remote_limit_independent_of_local_and_schedule(self):
+        self.rows = [row(A), row(B), row(C), row(D)]
+        self.tracks = {A: track(A, 15), B: track(B, 11), C: track(C, 10, True)}
+        self.put(D + ".mp4")
+        for change in (
+            dict(trackLimit=True),
+            dict(trackLimit=-1),
+            dict(trackLimit=4),
+            dict(budgetMB=99),
+            dict(combined=1),
+        ):
+            with self.assertRaises(ValueError):
+                server.edit(dict(action="sync_audio", **change))
+        self.sync.assert_not_called()
+        server.edit(
+            dict(action="sync_audio", trackLimit=1, budgetMB=100, combined=True)
+        )
+        self.wait_job()
+        self.assertFalse(server.job["error"])
+        self.remote.assert_called_once()
+        self.assertEqual(self.remote.call_args.args[0], self.tracks[B])
+        self.local.assert_called_once()
+        self.assertEqual(
+            [k for k in (A, B, C, D) if server.allrows[k]["times"]], [B, D]
+        )
+        self.assertNotIn("auto", server.shelf)
+        self.assertNotIn(SECRET, server.DB.read_text())
+        server.edit(dict(action="sync_audio", trackLimit=5))
+        self.wait_job()
+        self.assertFalse(server.allrows[C]["times"])
+        self.assertTrue(server.allrows[A]["times"])
+        self.assertFalse(self.sync.call_args.kwargs["audio"].combined)
+        server.edit(dict(action="sync_audio", trackLimit=1, combined=True))
+        self.wait_job()
+        self.assertTrue(server.allrows[C]["times"])
+
+    def test_screen_is_a_separate_local_source_and_not_reprocessed(self):
+        self.local.return_value = []
+        self.put(A + ".mp4")
+        self.rows = [row(A, indexStatus="作品未明确允许保存或受限，跳过音轨")]
+        with (
+            patch.object(server.screen_text, "enabled", return_value=True),
+            patch.object(server.screen_text, "scan", return_value=CUES) as ocr,
+        ):
+            server._sync(False)
+            self.assertEqual(server.view["coverage"]["gaps"]["blocked"], 1)
+            server._sync(True, local_only=True)
+            self.tracks = {A: track(A, 10)}
+            server._sync(True)
+            ocr.assert_called_once()
+        self.remote.assert_not_called()
+        self.local.assert_called_once()
+        server.init()
+        self.assertEqual(server.view["coverage"]["screenOnly"], 1)
+        self.assertEqual(server.view["coverage"]["timed"], 0)
+        self.assertEqual(server.view["coverage"]["gaps"]["silent"], 1)
+        self.assertEqual(server.allrows[A]["screen"], CUES)
+        self.assertFalse(server.allrows[A]["times"])
 
     def wait_job(self):
         worker = server.job_thread

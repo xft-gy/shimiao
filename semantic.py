@@ -68,6 +68,9 @@ def chunks(raw):
 def passages(row):
     key = row["id"]
     times = row.get("times") or []
+    for cue in row.get("screen") or []:
+        for part in chunks(cue["text"]):
+            yield Passage(key, "画面文字", part, cue["start"], cue["end"])
     for cue in row.get("chapters") or []:
         for part in chunks(cue["text"]):
             yield Passage(key, "章节", part, cue["start"], cue["end"])

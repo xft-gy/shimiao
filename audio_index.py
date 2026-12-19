@@ -205,7 +205,7 @@ def _read(track, dest, stop):
                         raise InterruptedError
                     if time.monotonic() > deadline:
                         raise Skip
-                    buf = response.read(128 * 1024)
+                    buf = response.read(min(128 * 1024, track.size - n + 1))
                     if not buf:
                         break
                     if n == 0 and buf[4:8] != b"ftyp":

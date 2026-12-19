@@ -51,3 +51,28 @@ test('同一查询按书签、时间字幕、章节、普通文稿依次优先',
   assert.equal(findClip(doc, query).label, '书签');
   assert.equal(findClip({transcript: query}, query).start, null);
 });
+
+test('只有画面文字也能定位，保留抽帧时间和独立来源', () => {
+  const cue = {text: '导出为 ＭＰ４', start: 0, end: 2.75};
+  const doc = {screen: [cue, {text: '正在导出', start: 6, end: 8}]};
+  for (const scope of ['all', 'text', 'screen']) {
+    const hit = findClip(doc, 'mp4', scope);
+    assert.deepEqual([hit.label, hit.excerpt, hit.start, hit.end], ['画面文字', cue.text, 0, 2.75]);
+    assert.equal(findClip(doc, 'mp4 正在导出', scope), null);
+  }
+  for (const scope of ['title', 'note', 'author']) assert.equal(findClip(doc, '导出', scope), null);
+  assert.equal(findClip({title: '导出'}, '导出', 'screen'), null);
+});
+
+test('画面文字排在章节和字幕之后、正文之前，可单独查画面', () => {
+  const query = '新建画布';
+  const doc = {transcript: query, screen: [{text: '点击新建画布', start: 2.2, end: 4.4}]};
+  assert.equal(findClip(doc, query).label, '画面文字');
+  doc.chapters = [{text: '新建画布并设置尺寸', start: 0, end: 30}];
+  assert.equal(findClip(doc, query).label, '章节');
+  doc.times = [{text: '先新建画布', start: 4.8, end: 6.2}];
+  assert.equal(findClip(doc, query, 'text').label, '字幕');
+  doc.meta = {marks: [{id: 'canvas', name: query, start: 6, end: 9}]};
+  assert.equal(findClip(doc, query).label, '书签');
+  assert.equal(findClip(doc, query, 'screen').start, 2.2);
+});

@@ -44,11 +44,27 @@
     <details id="coverage" hidden>
       <summary>
         <span>同步视频 <b id="covVideos"></b> 条</span>
-        <span class="ready"><b id="covTimed"></b> 条可搜台词并定位</span>
-        <span class="breakdown">仅章节 <b id="covChapters"></b>　仅文字 <b id="covPlain"></b>　仅清单 <b id="covMetadata"></b></span>
+        <span class="ready"><b id="covTimed"></b> 条有时间字幕</span>
+        <span class="breakdown">
+          <span>章节定位 <b id="covChapters"></b></span>
+          <span>仅画面定位 <b id="covScreen"></b></span>
+          <span>仅正文 <b id="covPlain"></b></span>
+          <span>仅清单 <b id="covMetadata"></b></span>
+        </span>
       </summary>
-      <p>只统计最近同步的抖音视频，包含已归档作品，不受下方搜索和筛选影响。每条只计一次，优先计入时间字幕，其次是章节、纯文字和清单。</p>
-      <p>章节可定位到主题，未必包含原话。纯文字可搜索，缺少播放时间。</p>
+      <p>统计上次同步的抖音视频，含已归档作品，不受筛选影响。按时间字幕、章节、画面文字、正文、清单依次归类，每条只计一次。</p>
+      <p>章节可定位到主题。画面文字来自本机视频抽帧识别，时间和文字可能有误。正文可搜索，缺少播放时间。</p>
+      <section id="covGaps" hidden>
+        <strong>还有 <b id="covUntimed"></b> 条没有时间字幕</strong>
+        <div class="gapCounts">
+          <span>有独立音轨，待复核 <b id="gapTrack"></b></span>
+          <span>未发现可用的独立音轨 <b id="gapCombined"></b></span>
+          <span>未允许保存或受限 <b id="gapBlocked"></b></span>
+          <span>未识别到有效中文语音 <b id="gapSilent"></b></span>
+          <span>其他 <b id="gapOther"></b></span>
+        </div>
+        <div>按上次同步状态分组，每条只计一次。仅凭这些状态，无法判断有多少条能成功听写。</div>
+      </section>
       <p id="covLocal"></p>
     </details>
     <div id="run" hidden>
@@ -91,13 +107,13 @@
           <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
             <circle cx="10" cy="10" r="7"/><path d="M15 15L22 22"/>
           </svg>
-          <input id="q" type="search" aria-label="查收藏夹" placeholder="查标题、作者、字幕、章节或书签" maxlength="150" autocomplete="off" spellcheck="false">
+          <input id="q" type="search" aria-label="查收藏夹" placeholder="查标题、作者、字幕、章节、画面文字或书签" maxlength="150" autocomplete="off" spellcheck="false">
           <kbd>/</kbd>
         </div>
         <div id="fields" role="group" aria-label="搜索范围"></div>
         <div id="semanticOptions" hidden>
           <label>作者<input id="authorFilter" type="search" maxlength="160" placeholder="输入昵称（选填）" autocomplete="off" spellcheck="false"></label>
-          <span class="hint">在本机查找相关字幕、章节、正文和标题，最多显示 30 条。</span>
+          <span class="hint">在本机查找相关字幕、章节、画面文字、正文和标题，最多显示 30 条。</span>
         </div>
       </section>
       <div class="bar">
@@ -109,6 +125,7 @@
           <option value="text">有文字内容</option>
           <option value="time">有时间字幕</option>
           <option value="chapter">有章节</option>
+          <option value="screen">有画面文字</option>
           <option value="empty">仅收藏信息</option>
           <option value="video">视频</option>
           <option value="other">图文与文章</option>

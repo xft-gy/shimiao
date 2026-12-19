@@ -60,10 +60,14 @@ header h1 { font-size: 28px; margin: 0; letter-spacing: -.04em; overflow-wrap: a
 #coverage summary { font-weight: 500; line-height: 1.85 }
 #coverage span { display: inline-block }
 #coverage .ready { color: #065b4e; font-weight: 650; margin: 0 13px }
-#coverage .breakdown { font-size: 13px }
+#coverage .breakdown { display: inline-flex; flex-wrap: wrap; gap: 0 14px; font-size: 13px; vertical-align: top }
 #coverage b { font-variant-numeric: tabular-nums }
 #coverage p { margin: 8px 0 0; font-size: 13px; line-height: 1.7 }
 #coverage p:first-of-type { padding-top: 10px; border-top: 1px solid #d6e5de }
+#covGaps { margin: 12px 0 4px; padding: 12px 14px; border-radius: 8px; background: #ffffffb3; font-size: 13px; line-height: 1.65 }
+#covGaps strong { font-size: 14px; color: var(--ink) }
+.gapCounts { display: flex; flex-wrap: wrap; gap: 4px 18px; margin: 6px 0 }
+.gapCounts b { color: var(--green) }
 
 #hero { background: white; border-radius: 16px; box-shadow: 0 4px 20px #22374205; border: 1px solid #d8ded7; overflow: hidden }
 
@@ -73,7 +77,7 @@ header h1 { font-size: 28px; margin: 0; letter-spacing: -.04em; overflow-wrap: a
 #query input { width: 100%; min-width: 0; font-size: 17px; border: 0; height: 50px; background: none; outline: none }
 #query kbd { color: #82918b; border: 1px solid var(--line); border-radius: 6px; padding: 0 8px }
 
-#fields { margin: 0 16px; overflow: auto; gap: 6px; padding: 3px 0 13px }
+#fields { margin: 0 16px; flex-wrap: wrap; gap: 6px; padding: 3px 0 13px }
 #fields button { border: none; padding: 5px 12px; color: var(--mut); font-size: 13px }
 #fields [data-field=semantic]:not(.on) { background: #fff4d7; color: #795305; font-weight: 600 }
 #fields [data-field=semantic]:not(.on):hover { background: #ffebae }
@@ -105,6 +109,8 @@ header h1 { font-size: 28px; margin: 0; letter-spacing: -.04em; overflow-wrap: a
 
 .meta { font-size: 12px; display: flex; flex-wrap: wrap; color: var(--mut); gap: 4px 10px; margin-top: 6px; align-items: center }
 .pill { color: #236a5a; font-size: 12px; background: #eaf5f1; padding: 1px 6px; border-radius: 5px }
+.pill.visual, .screenHint { color: #455486; background: #eff1fb }
+.screenHint { font-size: 13px; padding: 8px 10px; border-radius: 6px; margin: 6px 0; line-height: 1.65 }
 .gold { background: #faf0ce; color: #895800 }
 .info p { font-size: 14px; color: #52625e; margin: 6px 0 0; overflow-wrap: anywhere; word-break: break-word }
 .play { padding: 7px 10px; color: var(--green); background: #edf6f3; border-color: transparent; font-size: 13px }
@@ -240,8 +246,10 @@ mark { color: #694509; background: #ffe5a4; border-radius: 3px; padding: 0 1px }
 #autoPlan [type=checkbox] { width: 17px; height: 17px; accent-color: var(--green); margin: 3px 0 0; flex-shrink: 0 }
 #autoPlan label:has([disabled]) { color: var(--mut) }
 #autoPlan #onlineMedia { margin-top: 12px; padding-top: 12px; border-top: 1px solid #d8e7de }
-#autoPlan .audioOption .budgetLine { align-items: center; flex-wrap: wrap; color: var(--mut); font-size: 13px; font-weight: 500; gap: 7px }
-#autoPlan #budgetMB { width: 94px; height: auto; padding: 5px 8px; border-radius: 6px; margin: 0; background: white }
+#form .audioOption .budgetLine { align-items: center; flex-wrap: wrap; color: var(--mut); font-size: 13px; font-weight: 500; gap: 7px; margin: 7px 0 0 }
+#form .budgetLine input { width: 94px; height: auto; padding: 5px 8px; border-radius: 6px; margin: 0; background: white }
+#syncTrackLimit { width: auto; margin: 0; padding: 5px 8px; font-size: 13px; background: white }
+#syncMedia { margin-top: 12px; border-top: 1px solid #d8e7de; padding-top: 12px }
 #planTimes { color: var(--green); font-size: 13px; margin: 8px 0 }
 #planTimes:empty { display: none }
 #planJob { padding: 8px 10px; border-radius: 8px; background: #fff1c9 }
@@ -283,7 +291,9 @@ mark { color: #694509; background: #ffe5a4; border-radius: 3px; padding: 0 1px }
   .headerButtons { gap: 6px; max-width: 100%; flex-wrap: wrap }
   #coverage { padding: 10px 12px; font-size: 13px }
   #coverage .ready { margin: 0 0 0 5px }
-  #coverage .breakdown { display: block; margin-left: 16px; font-size: 12px }
+  #coverage .breakdown { display: flex; gap: 0 10px; margin-left: 16px; font-size: 12px }
+  .gapCounts { display: grid }
+  .gapCounts b { float: right }
   #autoPlan .audioOption { padding: 13px }
   header h1 { font-size: 22px }
   header button { padding: 7px 9px; font-size: 13px }
@@ -340,6 +350,9 @@ mark { color: #694509; background: #ffe5a4; border-radius: 3px; padding: 0 1px }
   #descriptions .row { display: block }
 }
 
-@media (max-width: 344px) {
-  #fields { display: grid; grid-template-columns: repeat(3, 1fr) }
+@media (max-width: 490px) {
+  #fields { display: grid; grid-template-columns: repeat(4, 1fr); row-gap: 3px }
+}
+@media (max-width: 354px) {
+  #fields { grid-template-columns: repeat(3, 1fr) }
 }

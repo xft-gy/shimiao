@@ -81,7 +81,14 @@ def due(options, now=None):
 
 def coverage(rows, ready):
     result = dict(
-        videos=0, timed=0, chaptersOnly=0, plainOnly=0, metadataOnly=0, localReady=0
+        videos=0,
+        timed=0,
+        chaptersOnly=0,
+        plainOnly=0,
+        metadataOnly=0,
+        screenOnly=0,
+        localReady=0,
+        gaps=dict(track=0, combined=0, blocked=0, silent=0, other=0),
     )
     for key, d in rows.items():
         if d["kind"] != "video" or not d.get("live") or d.get("demo"):
@@ -90,10 +97,22 @@ def coverage(rows, ready):
         if d.get("times"):
             result["timed"] += 1
             continue
-        if key in ready or d.get("local"):
+        gap = {
+            "下次同步时可选本机听写": "track",
+            "没有可用的独立音轨": "combined",
+            "作品未明确允许保存，跳过音轨": "blocked",
+            "作品未明确允许保存或受限，跳过音轨": "blocked",
+            "未识别到有效中文语音": "silent",
+        }.get(d.get("indexStatus"), "other")
+        result["gaps"][gap] += 1
+        if (key in ready or d.get("local")) and not (
+            d.get("screen") and gap == "silent"
+        ):
             result["localReady"] += 1
         if d.get("chapters"):
             result["chaptersOnly"] += 1
+        elif d.get("screen"):
+            result["screenOnly"] += 1
         elif d.get("transcript"):
             result["plainOnly"] += 1
         else:
@@ -112,7 +131,7 @@ def match(items, movie_for, stop):
     return matches
 
 
-def plan(shelf, keys, matches, tracks, speech, budget):
+def plan(shelf, keys, matches, tracks, speech, budget, *, track_limit=0):
     """Never replace a reviewed cue. Prefer usable local assets over a fresh transfer."""
     queue = {}
     deferred = 0
@@ -137,6 +156,13 @@ def plan(shelf, keys, matches, tracks, speech, budget):
                 continue
         if not speech:
             continue
+        if (
+            asset
+            and asset.path
+            and row.get("screen")
+            and row.get("indexStatus") == "未识别到有效中文语音"
+        ):
+            continue
         if asset and asset.path:
             local.append((row["duration"], key, asset.path))
         elif key in tracks:
@@ -144,6 +170,14 @@ def plan(shelf, keys, matches, tracks, speech, budget):
     # The URL of a short-lived remote track might expire during a long local job.
     # Process eligible small transfers first. Deduct the full advertised cost even on error.
     for k, track in sorted(web, key=lambda pair: (pair[1].combined, pair[1].size)):
+        if track_limit and len(queue) >= track_limit:
+            deferred += 1
+            shelf["items"][k]["indexStatus"] = (
+                "超出本次条数，留待下次同步"
+                if track.combined
+                else "下次同步时可选本机听写"
+            )
+            continue
         if track.size > budget:
             deferred += 1
             shelf["items"][k]["indexStatus"] = "超出本次流量预算，留待下次同步"

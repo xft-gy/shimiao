@@ -262,6 +262,7 @@ def normalize(raw):
         duration=number(raw.get("duration")),
         times=times,
         chapters=valid_times(raw.get("chapters")),
+        screen=valid_times(raw.get("screen"), duration=number(raw.get("duration"))),
         indexSource=source
         if times and source in ("audio", "captions", "combined", "local", "library")
         else "",
@@ -335,6 +336,7 @@ def merge(shelf, content, folders=(), online=False):
             "transcript",
             "duration",
             "chapters",
+            "screen",
         ):
             if old.get(field) and (
                 not incoming.get(field) or field == "transcript" or not online

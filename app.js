@@ -49,7 +49,8 @@ const views = {
   demo: ['演示收藏', d => d.demo],
   archive: ['归档', d => d.meta.archive]
 };
-const fields = {all: '全部', semantic: '按意思查', title: '标题', text: '视频内容', note: '备注与书签', author: '作者'};
+const fields = {all: '全部', semantic: '按意思查', title: '标题', text: '视频内容', screen: '画面文字', note: '备注与书签', author: '作者'};
+const screenHint = '画面文字来自本机视频抽帧识别（OCR），时间指向字迹清晰的画面附近。文字和时间可能有误，核对台词请听原片。';
 const types = {video: '视频', image: '图文', article: '文章'};
 const dlog = $('#drawer'), form = $('#form'), q = $('#q'), filter = $('#filter');
 const authorFilter = $('#authorFilter'), defaultHint = q.placeholder;
@@ -126,7 +127,12 @@ async function act(action, args = {}) {
 async function load() {
   data = await api('/api/list');
   docs = data.items;
-  for (const d of docs) d.chapters ??= [];
+  for (const d of docs) {
+    d.times ??= [];
+    d.chapters ??= [];
+    d.screen ??= [];
+    d.hasText = !!(d.hasText || d.times.length || d.chapters.length || d.screen.length || d.transcript);
+  }
   files = Object.fromEntries(docs.map(d => [d.id, d]));
   for (const id of chosen) if (!files[id]) chosen.delete(id);
   $('#loading').hidden = true;
@@ -136,7 +142,8 @@ async function load() {
   const updated = active && files[active.id];
   if (updated && $('#indexRefresh')) {
     $('#indexRefresh').hidden = updated.times.length === active.times.length &&
-      updated.chapters.length === active.chapters.length && updated.indexStatus === active.indexStatus;
+      updated.chapters.length === active.chapters.length && updated.screen.length === active.screen.length &&
+      updated.indexStatus === active.indexStatus;
   }
   lastJob = data.job.rev;
   statusBar(data.job);
@@ -203,8 +210,8 @@ document.addEventListener('visibilitychange', () => {
   if (!document.hidden && data) poll();
 });
 
-async function launch(action, ids = []) {
-  await act(action, {ids});
+async function launch(action, ids = [], options = {}) {
+  await act(action, {ids, ...options});
   if (dlog.open) dlog.close();
   clearBatch();
   await poll();
@@ -453,7 +460,7 @@ async function tryDemo() {
 
 function exportBackup() {
   pop('导出 JSON 备份', `
-    <p>备份包含收藏清单、正文、章节、时间字幕、文件夹、备注、标签和书签。请妥善保管这个文件。</p>
+    <p>备份包含收藏清单、正文、章节、时间字幕、画面文字、文件夹、备注、标签和书签。请妥善保管这个文件。</p>
     <p>登录信息、视频文件和演示素材不会导出。换电脑后可从「导入清单」恢复，再关联原视频。</p>`, async () => {
     const blob = await api('/api/export');
     const link = document.createElement('a');
@@ -533,7 +540,7 @@ function selectedView(d) {
 
 function filterOK(d) {
   return {
-    local: d.local, text: d.hasText, time: d.times.length, chapter: d.chapters.length,
+    local: d.local, text: d.hasText, time: d.times.length, chapter: d.chapters.length, screen: d.screen.length,
     empty: !d.hasText, video: d.kind === 'video',
     other: d.kind !== 'video', fresh: !d.meta.seen, '': true
   }[filter.value];
@@ -550,9 +557,29 @@ function updateCoverage() {
   $('#covVideos').textContent = coverage.videos;
   $('#covTimed').textContent = coverage.timed;
   $('#covChapters').textContent = coverage.chaptersOnly;
+  $('#covScreen').textContent = coverage.screenOnly ?? 0;
   $('#covPlain').textContent = coverage.plainOnly;
   $('#covMetadata').textContent = coverage.metadataOnly;
+  const missing = coverage.videos - coverage.timed;
+  const gaps = coverage.gaps;
+  $('#covGaps').hidden = !gaps || !missing;
+  if (gaps && missing) {
+    $('#covUntimed').textContent = missing;
+    $('#gapTrack').textContent = gaps.track;
+    $('#gapCombined').textContent = gaps.combined;
+    $('#gapBlocked').textContent = gaps.blocked;
+    $('#gapSilent').textContent = gaps.silent;
+    $('#gapOther').textContent = gaps.other;
+  }
+  $('#covLocal').hidden = !coverage.localReady;
   $('#covLocal').textContent = `其中 ${coverage.localReady} 条有本机资料待处理，尚无时间字幕。可在「自动索引」中立即处理。`;
+}
+
+function cuesFor(d, label) {
+  if (label === '字幕') return d.times;
+  if (label === '章节') return d.chapters;
+  if (label === '画面文字') return d.screen;
+  return [];
 }
 
 function stopSemantic() {
@@ -582,7 +609,7 @@ function startSemantic(term, entries) {
         request.rows = result.hits.filter(hit => allowed.has(hit.id)).map(hit => {
           const d = files[hit.id];
           // 只允许用这条作品已有的时间定位，标题与普通文稿没有对应时间。
-          const cues = hit.label === '字幕' ? d.times : hit.label === '章节' ? d.chapters : [];
+          const cues = cuesFor(d, hit.label);
           const single = cues.some(c => c.start === hit.start && c.end === hit.end);
           const context = !single && hit.label === '字幕' && hit.end > hit.start &&
             cues.some(c => c.start === hit.start) && cues.some(c => c.end === hit.end);
@@ -668,8 +695,9 @@ function draw() {
   $('#notice').textContent = showCoverage ? hint : [
     group.filter(d => d.times.length).length + ' 条有时间字幕',
     group.filter(d => !d.times.length && d.chapters.length).length + ' 条有章节但无逐句字幕',
+    group.filter(d => d.screen.length).length + ' 条有画面文字',
     hint
-  ].join('　·　');
+  ].filter(Boolean).join('　·　');
   for (const button of $('#fields').children) {
     const on = scope === button.dataset.field;
     button.classList.toggle('on', on);
@@ -677,14 +705,14 @@ function draw() {
   }
   const byMeaning = scope === 'semantic';
   $('#semanticOptions').hidden = !byMeaning;
-  q.placeholder = byMeaning ? '描述大意，不必记住原话' : defaultHint;
+  q.placeholder = byMeaning ? '描述大意，不必记住原话' : scope === 'screen' ? '查画面上的字，如按钮名、菜单或路牌' : defaultHint;
   q.maxLength = byMeaning ? 120 : 150;
 
   const term = q.value.trim();
   hits = [];
   if (byMeaning) return renderResults(semanticResults(group, term));
   for (const d of group) {
-    if (!filterOK(d)) continue;
+    if (!filterOK(d) || (scope === 'screen' && !d.screen.length)) continue;
     const hit = findClip(d, term, scope);
     if (!hit) continue;
     if (!term && page === 'marks' && d.meta.marks?.length) {
@@ -716,17 +744,19 @@ function noResults(term) {
   const messages = {
     live: '点击「同步抖音」查看登录与只读同步说明。',
     imported: '点击「添加收藏」，粘贴完整作品链接或导入清单。',
-    marks: '在章节、字幕或本机视频上点「夹个书签」，保存想回看的片段。',
+    marks: '在章节、字幕、画面文字或本机视频上点「夹个书签」，保存想回看的片段。',
     local: '打开视频收藏，点击「关联本机 MP4」添加已有原片。',
     archive: '已归档的作品会留在这里，随时可以恢复。',
     folder: '打开作品选择文件夹，或在「全部记录」中批量整理。',
     all: '可以在「归档」里恢复作品，或重新添加收藏。'
   };
   let body = messages[page] || '打开作品，在详情里标记状态。';
-  if (term || filter.value) {
-    body = scope === 'text' ? '仅搜索已保存的正文、字幕和章节。' : '可以换个词，或清空当前筛选。';
+  if (term || filter.value || scope === 'screen') {
+    body = scope === 'text' ? '仅搜索已保存的正文、字幕、章节和画面文字。'
+      : scope === 'screen' ? '只查本机视频里已识别的画面文字。可以换个词或改查视频内容。'
+      : '可以换个词，或清空当前筛选。';
     body += '<div class="row">';
-    if (term && scope === 'title') body += '<button id="toText" class="prime">改查视频内容</button>';
+    if ((term && scope === 'title') || scope === 'screen') body += '<button id="toText" class="prime">改查视频内容</button>';
     body += '<button id="reset">清空筛选</button></div>';
   }
   return `<div class="empty"><b>${term ? '没有匹配的收藏' : '这里暂时没有作品'}</b>${body}</div>`;
@@ -742,7 +772,8 @@ function highlight(source) {
 
 function hitLabel(hit) {
   if (hit.context) return '连续字幕';
-  const label = hit.label === '章节' ? '章节（非逐字）' : hit.label;
+  const label = hit.label === '章节' ? '章节（非逐字）' :
+    hit.label === '画面文字' && hit.start != null ? '画面文字 · 大致位置' : hit.label;
   return scope === 'semantic' && hit.start == null ? label + ' · 无对应时间' : label;
 }
 const subtitleSource = d => ({
@@ -774,12 +805,13 @@ function card({d, hit}, index) {
   const title = d.title.split(/\s+#/)[0].trim() || d.title;
   const tile = d.demo ? $('#start svg').outerHTML
     : '<strong>' + esc([...(d.author || types[d.kind]).trim()].slice(0, 2).join('')) + '</strong>';
-  const note = hit.excerpt ? `<p>${pill(hitLabel(hit))} ${highlight(hit.excerpt)}</p>`
+  const visual = hit.label === '画面文字';
+  const note = hit.excerpt ? `<p>${pill(hitLabel(hit), visual ? 'visual' : '')} ${highlight(hit.excerpt)}</p>`
     : m.note ? `<p>${esc(m.note.slice(0, 100))}</p>` : '';
   const selected = chosen.has(d.id);
   const local = hit.start != null && d.local
     ? `<button class="play">▶ ${d.demo ? '' : '本机 '}${at(hit.start)}</button>` : '';
-  const save = scope === 'semantic' && hit.start != null && d.kind === 'video'
+  const save = (scope === 'semantic' || visual) && hit.start != null && d.kind === 'video'
     ? '<button data-save-hit>夹个书签</button>' : '';
   const timing = local + seekButton(d, hit) + save;
   const neighbors = adjacentChapters(d, hit);
@@ -798,7 +830,8 @@ function card({d, hit}, index) {
         <span>${types[d.kind]}</span>
         ${d.times.length ? pill(subtitleSource(d)) : ''}
         ${d.chapters.length && hit.label !== '章节' ? pill('章节（非逐字）') : ''}
-        ${!d.hasText ? '<span>仅清单</span>' : !d.chapters.length && !d.times.length ? pill('可查正文') : ''}
+        ${d.screen.length && !visual ? pill('画面文字', 'visual') : ''}
+        ${!d.hasText ? '<span>仅清单</span>' : !d.chapters.length && !d.times.length && !d.screen.length ? pill('可查正文') : ''}
         ${m.folder ? pill(m.folder, 'gold') : ''}
         ${m.marks?.length ? pill(m.marks.length + ' 枚书签', 'gold') : ''}
         ${m.pin ? pill('稍后看') : ''}${m.seen ? pill('已看完') : ''}
@@ -859,20 +892,23 @@ function jump(start, end, play = true) {
 
 function markForm(m = null, cue = null, target = active) {
   const v = target === active ? $('#movie') : null;
-  if (v && !m && clip.start == null && v.readyState < 1) return notify('正在读取视频，请稍候');
+  if (v && !m && !cue && clip.start == null && v.readyState < 1) return notify('正在读取视频，请稍候');
   const pos = v?.currentTime || 0;
   const useClip = target === active && clip.start != null &&
-    (!v || (clip.linked && v.readyState < 1) || (pos >= clip.start - .5 && pos <= clip.end + .65));
-  const range = m || cue || (useClip ? clip : null) || (!v && (target.times[0] || target.chapters[0]));
+    (!v || ((clip.linked || clip.label === '画面文字') && v.readyState < 1) ||
+      (pos >= clip.start - .5 && pos <= clip.end + .65));
+  const range = m || cue || (useClip ? clip : null) || (!v && (target.times[0] || target.chapters[0] || target.screen[0]));
+  const visual = range?.label === '画面文字' || target.screen.includes(range);
   let duration = v?.duration || target.duration || 0;
   if (!duration) {
-    for (const entries of [target.times, target.chapters, target.meta.marks || []]) {
+    for (const entries of [target.times, target.chapters, target.screen, target.meta.marks || []]) {
       for (const entry of entries) duration = Math.max(duration, entry.end);
     }
   }
   const start = range?.start ?? Math.max(0, Math.min(pos, duration - .1));
   const end = Math.min(range?.end ?? start + 15, duration);
-  const name = m?.name || cue?.text || ((scope === 'semantic' || range?.linked) && range?.text) || q.value.trim() || range?.text || '';
+  const name = m?.name || cue?.text || (visual && (range.text || range.excerpt)) ||
+    ((scope === 'semantic' || range?.linked) && range?.text) || q.value.trim() || range?.text || '';
   v?.pause();
   pop(m ? '编辑书签' : '夹个书签', `
     <label>下次会拿什么词查它？
@@ -883,6 +919,7 @@ function markForm(m = null, cue = null, target = active) {
       <label>到<input id="end" value="${clock(end)}"></label>
     </div>
     ${range?.context ? '<p class="hint">默认保存这一组连续字幕。可微调起止时间。</p>' : ''}
+    ${visual ? '<p class="screenHint">画面文字的时间为估计值。可对照原片调整起止时间。</p>' : ''}
     <div class="hint">填写分秒或总秒数，可带小数。最晚到 ${clock(duration)}。书签仅保存在本机。</div>`, async () => {
     const a = seconds($('#begin').value), b = seconds($('#end').value);
     if (!Number.isFinite(a) || !Number.isFinite(b) || a < 0 || b <= a || b > duration + .1) {
@@ -915,7 +952,7 @@ function refreshMarks(changedId) {
       : `<span class="markInfo">${label}</span>`;
     return `<div class="row">${info}${seekButton(active, m)}
       ${active.kind === 'video' ? `<button data-rename="${esc(m.id)}">编辑</button>` : ''}</div>`;
-  }).join('') || `<span class="hint">${active.local ? '暂停在想记住的位置，再点「夹个书签」。' : '从字幕或章节选一段，点「夹个书签」保存时间。'}</span>`;
+  }).join('') || `<span class="hint">${active.local ? '暂停在想记住的位置，再点「夹个书签」。' : '从字幕、章节或画面文字选一段，点「夹个书签」保存时间。'}</span>`;
   list.onclick = event => {
     const id = event.target.dataset.mark || event.target.dataset.rename;
     const m = active.meta.marks?.find(z => z.id === id);
@@ -929,6 +966,7 @@ function refreshMarks(changedId) {
 }
 
 function renderCues(list, cues, word = '', selection) {
+  const visual = cues === active.screen;
   list.innerHTML = cues.map((t, i) => {
     if (word && !t.text.toLowerCase().includes(word)) return '';
     const selected = selection && i >= selection.first && i < selection.limit;
@@ -936,10 +974,10 @@ function renderCues(list, cues, word = '', selection) {
       : `<b>${at(t.start)}</b>${esc(t.text)}`;
     const body = active.local ? `<button class="cueText" data-index="${i}">▶ ${text}</button>`
       : `<span class="cueText">${text}</span>`;
-    const mark = !active.local && active.kind === 'video'
+    const mark = (!active.local || visual) && active.kind === 'video'
       ? `<button data-bookmark="${i}">夹个书签</button>` : '';
     return `<div class="cue">${body}${seekButton(active, t)}${mark}</div>`;
-  }).join('') || '没有匹配的字幕。';
+  }).join('') || (visual ? '没有匹配的画面文字。' : '没有匹配的字幕。');
   if (selection && !word) {
     const row = list.querySelector('mark')?.closest('.cue');
     if (row) list.scrollTop = row.offsetTop - list.firstElementChild.offsetTop;
@@ -956,7 +994,7 @@ function renderCues(list, cues, word = '', selection) {
 
 function mediaControls(d) {
   if (d.kind !== 'video') return '';
-  const canSeek = !d.demo && (d.times.length || d.chapters.length || d.meta.marks?.length);
+  const canSeek = !d.demo && (d.times.length || d.chapters.length || d.screen.length || d.meta.marks?.length);
   const tips = [];
   if (d.indexStatus) tips.push(esc(d.indexStatus));
   if (canSeek) tips.push(data.features.sync
@@ -998,16 +1036,16 @@ function subtitleWindow(cues, start, end) {
 function linkedClip(d, code, start, end) {
   if (!code) return {linked: true};
   if (!(0 <= start && start < end && end <= 1e8)) return {linked: true, missing: true};
-  const subtitles = code === 's';
-  const cues = subtitles ? d.times : d.chapters;
+  const label = {s: '字幕', c: '章节', v: '画面文字'}[code];
+  const cues = cuesFor(d, label);
   const index = cues.findIndex(t => t.start === start && t.end === end);
   const match = index >= 0 ? {first: index, limit: index + 1}
-    : subtitles && subtitleWindow(cues, start, end);
+    : label === '字幕' && subtitleWindow(cues, start, end);
   if (!match) return {linked: true, missing: true};
   const rows = cues.slice(match.first, match.limit);
   const text = rows.map(row => row.text).join(' ');
   return {
-    linked: true, ...match, label: subtitles ? '字幕' : '章节', context: rows.length > 1,
+    linked: true, ...match, label, context: rows.length > 1,
     start: rows[0].start, end: Math.max(...rows.map(row => row.end)), text, excerpt: text
   };
 }
@@ -1021,7 +1059,7 @@ function openClipLink() {
   }
   if (form.open) return showError(new Error('请先完成或关闭当前操作，再打开片段链接。'));
   if (editing) return notify('请先保存整理，再打开片段链接。');
-  const parts = /^#clip\/(\d{8,22})(?:\/([sc])\/(\d+(?:\.\d+)?)\/(\d+(?:\.\d+)?))?$/.exec(location.hash);
+  const parts = /^#clip\/(\d{8,22})(?:\/([scv])\/(\d+(?:\.\d+)?)\/(\d+(?:\.\d+)?))?$/.exec(location.hash);
   const d = parts && files[parts[1]];
   if (!d) {
     if (linked) dlog.close();
@@ -1036,10 +1074,11 @@ function detail(d, h) {
   clip = h;
   stopAt = null;
   const m = d.meta;
-  const canMark = d.kind === 'video' && (d.local || d.times.length || d.chapters.length);
+  const canMark = d.kind === 'video' && (d.local || d.times.length || d.chapters.length || d.screen.length);
+  const visual = h.label === '画面文字';
   const untimed = (scope === 'semantic' || h.linked) && h.start == null;
   const canMarkHere = canMark && (!untimed || d.local);
-  const timeLabel = h.linked ? clipTime : at;
+  const timeLabel = h.linked || visual ? clipTime : at;
   const labels = {pin: ['稍后看', '移出稍后看'], seen: ['标为已看完', '标为未看'], archive: ['归档', '移出归档']};
   const url = !d.demo && d.url && workUrl(d.url);
   const source = d.demo ? '虚构演示' : [d.live && '抖音同步', d.imported && '本地导入'].filter(Boolean).join('、') || '历史同步';
@@ -1050,13 +1089,14 @@ function detail(d, h) {
       <button class="x" id="close" aria-label="关闭">×</button>
     </div>
     <h2>${esc(d.title.slice(0, 170))}</h2><span class="hint">${esc(lead)}</span>
-    ${h.missing ? '<p class="msg" role="status">链接中的时间与本机字幕或章节不符，请重新查找。</p>' : ''}
+    ${h.missing ? '<p class="msg" role="status">链接中的时间与本机字幕、章节或画面文字不符，请重新查找。</p>' : ''}
     <p class="msg" id="indexRefresh" role="status" hidden>这条作品的索引已更新，重新打开详情即可查看。</p>
     ${d.local ? `<video id="movie" controls preload="metadata" playsinline src="/video/${esc(d.id)}"></video>` : ''}
     ${h.excerpt ? `<div class="box" data-match="${esc(h.mark)}">
       ${h.start != null ? `<div class="row matchTime"><b>${timeLabel(h.start)} – ${timeLabel(h.end)}　${esc(hitLabel(h))}</b>${seekButton(d, h)}</div>` : ''}
       ${untimed ? `<b>${esc(hitLabel(h))}</b><br>` : ''}
       ${h.context ? '<div class="hint">这里合并了几句相邻的字幕，夹书签时可以调整起止时间。</div>' : ''}
+      ${visual ? `<div class="screenHint">${screenHint}</div>` : ''}
       ${highlight(h.excerpt)}</div>` : ''}
     <div class="row options">
       ${canMarkHere ? '<button class="prime" id="mark">＋ 夹个书签</button>' : ''}
@@ -1064,12 +1104,17 @@ function detail(d, h) {
     </div>
     ${canMark || m.marks?.length ? '<h3>片段书签</h3><div class="marks" id="marks"></div>' : ''}
     ${mediaControls(d)}
-    ${d.chapters.length ? `<details id="chapterDetail" ${!d.times.length ? 'open' : ''}>
+    ${d.chapters.length ? `<details id="chapterDetail" ${!d.times.length && !visual ? 'open' : ''}>
       <summary>章节（非逐字） · ${d.chapters.length} 段</summary>
       <div class="transcript" id="chapters"></div></details>` : ''}
     ${d.times.length ? `<details id="timeDetail"><summary>时间字幕 · ${d.times.length} 段${d.indexSource ? ' · ' + esc(subtitleSource(d)) : ''}</summary>
       <p><input type="search" placeholder="在这条视频里查原话" id="inside" aria-label="查原话"></p>
       <div class="transcript" id="segments"></div></details>` : ''}
+    ${d.screen.length ? `<details id="screenDetail">
+      <summary>画面文字 · ${d.screen.length} 段</summary>
+      ${visual && h.excerpt ? '' : `<p class="screenHint">${screenHint}</p>`}
+      <p><input type="search" placeholder="在这条视频里查画面上的字" id="insideScreen" aria-label="查画面文字"></p>
+      <div class="transcript" id="screenSegments"></div></details>` : ''}
     ${d.transcript ? `<details><summary>已保存的文字</summary><p class="transcript">${esc(d.transcript)}</p></details>` : ''}
     ${d.title.length > 170 ? `<details><summary>展开完整标题</summary><p>${esc(d.title)}</p></details>` : ''}
     <div class="group">
@@ -1121,15 +1166,23 @@ function detail(d, h) {
     v.onerror = () => notify('当前浏览器无法播放此视频，请检查 MP4 编码。');
     if (h.start != null) jump(h.start, h.end, !h.linked);
   }
-  if ($('#inside')) {
-    const selection = h.linked && h.label === '字幕' ? h : null;
-    const tlist = () => renderCues($('#segments'), d.times, $('#inside').value.toLowerCase().trim(), selection);
-    $('#inside').oninput = tlist;
-    const section = $('#timeDetail');
+  function searchableCues(section, list, input, cues, selection, expand = false) {
+    const tlist = () => renderCues(list, cues, input.value.toLowerCase().trim(), selection);
+    input.oninput = tlist;
     section.ontoggle = () => {
       if (section.isConnected && section.open) tlist();
     };
-    if (selection) section.open = true;
+    if (selection || expand) section.open = true;
+  }
+  if ($('#inside')) {
+    const selection = h.linked && h.label === '字幕' ? h : null;
+    searchableCues($('#timeDetail'), $('#segments'), $('#inside'), d.times, selection);
+  }
+  if ($('#insideScreen')) {
+    const i = visual ? d.screen.findIndex(t => t.start === h.start && t.end === h.end) : -1;
+    const selection = i < 0 ? null : {first: i, limit: i + 1};
+    searchableCues($('#screenDetail'), $('#screenSegments'), $('#insideScreen'), d.screen, selection,
+      !d.times.length && !d.chapters.length);
   }
   if ($('#chapters')) {
     const selection = h.linked && h.label === '章节' ? h : null;
@@ -1213,6 +1266,24 @@ function updateAutoActions() {
     data.auto?.paused ? '计划已暂停' : next && '下次计划 ' + next].filter(Boolean).join('　·　');
 }
 
+const mediaHint = '联网听写一次只下载一条，处理后删除临时媒体，保留文字和时间。独立音轨每条上限 96 MiB。支持识字的 Mac 还会在本机短视频听写无结果时尝试读取画面文字。';
+const combinedHint = '仅在你有权处理且平台明确允许保存时勾选。可能临时下载整条视频，每条上限 256 MiB。';
+
+function mediaBudget(id, label, value = 1000) {
+  return `<label class="budgetLine">${label}
+      <input id="${id}" type="number" min="100" max="10000" step="1" inputmode="numeric" value="${esc(value)}"> MB
+    </label>
+    <p class="hint">填 100 至 10000 的整数。按本批音轨和视频标注的大小计，不含网页等流量。临时文件逐条清理。</p>`;
+}
+
+function readBudget(id) {
+  const budget = $(id).valueAsNumber;
+  if (!Number.isInteger(budget) || budget < 100 || budget > 10000) {
+    throw new Error('媒体流量上限请填 100 至 10000 的整数。');
+  }
+  return budget;
+}
+
 function autoSettings() {
   const plan = data.auto || {};
   const {sync, asr, localSources} = data.features;
@@ -1224,7 +1295,7 @@ function autoSettings() {
       <input id="autoEnabled" type="checkbox" ${plan.enabled ? 'checked' : ''} ${!sync && !plan.enabled ? 'disabled' : ''}>
       每 12 小时自动同步并索引抖音收藏
     </label>
-    <p class="hint">开启或更新计划后立即同步。仅在拾秒运行时执行，启动时会补做已到期的任务。取消勾选并保存即可关闭。</p>
+    <p class="hint">开启或更新计划后立即同步。仅在手动启动拾秒后执行，Skill 查询不会触发，启动时会补做已到期的任务。取消勾选并保存即可关闭。</p>
     <p class="hint">仅限你有权处理且已获平台授权的来源。请在独立窗口登录抖音，到期后平台可能要求重新验证。</p>
     <p class="planTimes" id="planTimes"></p>
     ${sync ? '' : `<details><summary>定时同步需要浏览器组件</summary>${browserSetup}</details>`}
@@ -1232,22 +1303,20 @@ function autoSettings() {
     <div class="audioOption">
       <label><input id="autoSpeech" type="checkbox" ${plan.speech && asr ? 'checked' : ''} ${asr ? '' : 'disabled'}>
         ${sync ? '在本机听写已有音视频和独立音轨' : '听写本机已有音视频'}</label>
-      <p class="hint">默认索引清单里的章节和字幕。额外听写需要本机模型，只能处理允许保存的来源，转写可能有误。</p>
+      <p class="hint">同步清单不会下载整库原片，默认索引清单里的章节和字幕。听写需要本机模型，仅限允许保存的来源，转写可能有误。</p>
+      ${sync ? `<p class="hint">${mediaHint}</p>` : ''}
       ${asr ? '' : `<details><summary>本机模型尚未配置</summary>${modelSetup}</details>`}
       <div id="onlineMedia" hidden>
         <label><input id="autoCombined" type="checkbox" ${plan.combined ? 'checked' : ''}>
           额外听写合流视频（音画合一）</label>
-        <p class="hint">仅在你有权保存且平台允许保存时勾选。合流视频更耗流量。临时音视频处理后清理。</p>
-        <label class="budgetLine">每轮自动索引流量上限
-          <input id="budgetMB" type="number" min="100" max="10000" step="1" inputmode="numeric" value="${esc(plan.budgetMB ?? 1000)}"> MB
-        </label>
-        <p class="hint">独立音轨和合流视频合计，可填 100 至 10000 的整数。</p>
+        <p class="hint">${combinedHint}</p>
+        ${mediaBudget('budgetMB', '每轮自动索引流量上限', plan.budgetMB ?? 1000)}
       </div>
     </div>
 
     <section class="localIndex">
       <p class="hint">${localNote}只读已配置的资料目录和关联 MP4，无需浏览器。${asr
-        ? '这次会自动转写本机音视频，不受上方听写开关影响。'
+        ? '这次会自动转写本机音视频，不受上方听写开关影响。短视频听写无结果时，支持识字的 Mac 会尝试在本机识别画面文字。'
         : '未配置语音模型，本次只读取已有字幕和文字。'}</p>
       <button id="localIndex">立即索引本机资料</button>
       <details><summary>${localSources ? '已配置本机资料目录，查看文件命名' : '如何设置本机资料目录'}</summary>
@@ -1264,10 +1333,7 @@ function autoSettings() {
     const enabled = $('#autoEnabled').checked;
     const speech = $('#autoSpeech').checked;
     const combined = speech && sync && $('#autoCombined').checked;
-    const budgetMB = $('#budgetMB').valueAsNumber;
-    if (!Number.isInteger(budgetMB) || budgetMB < 100 || budgetMB > 10000) {
-      throw new Error('每轮联网音视频上限请填 100 至 10000 的整数。');
-    }
+    const budgetMB = readBudget('#budgetMB');
     if (enabled && !sync) throw new Error('请先安装浏览器组件，或取消勾选定时同步。');
     await act('configure', {enabled, speech, combined, budgetMB});
     await load();
@@ -1312,12 +1378,27 @@ function autoSettings() {
 }
 
 function sync() {
-  const scope = `<p>只读同步会保存收藏清单，并自动索引清单里提供的章节和字幕。章节只概括主题，逐句字幕取决于页面实际提供的内容。</p>`;
+  const scope = `<p>只读同步保存清单及其中的章节和字幕，不会下载整库原片。章节只概括主题，部分作品没有字幕。</p>`;
   const audio = `<div class="audioOption">
     <label><input type="checkbox" id="syncAudio" ${!data.features.sync || !data.features.asr ? 'disabled' : ''}>
-      同步后自动听写可用的新音轨</label>
-    <p class="hint">优先使用本机资料。联网听写仅处理允许保存且你有权使用的独立音轨。需要本机模型，会消耗流量。临时音轨处理后清理，停止任务会保留已完成的转写。</p>
-    <p class="hint">部分作品没有可用音轨，自动听写也可能出错。</p>
+      本次同步后听写可用音轨</label>
+    <p class="hint">优先用本机资料。仅限有权使用且允许保存的来源。模型听写可能有误。</p>
+    <p class="hint">${mediaHint}</p>
+    <div id="syncMedia" hidden>
+      <label class="budgetLine">本次联网媒体上限
+        <select id="syncTrackLimit" aria-describedby="syncLimitHint">
+          <option value="1" selected>先试 1 条</option>
+          <option value="5">最多 5 条</option>
+          <option value="10">最多 10 条</option>
+          <option value="0">只按流量预算</option>
+        </select>
+      </label>
+      <p class="hint" id="syncLimitHint">只限制联网获取的音轨和视频条数。已有本机资料不受影响。</p>
+      <label><input type="checkbox" id="syncCombined" disabled>额外听写合流 MP4（音画合一）</label>
+      <p class="hint">${combinedHint}</p>
+      ${mediaBudget('syncBudgetMB', '本次媒体流量上限')}
+      <p class="hint">仅本次生效，达到条数或流量上限后不会自动续跑。下次默认关闭听写和合流，自动索引计划保持原样。</p>
+    </div>
     ${data.features.asr ? '' : `<details><summary>本机转写尚未配置，查看安装步骤</summary>${modelSetup}</details>`}
   </div>`;
   if (!data.features.sync) {
@@ -1325,12 +1406,29 @@ function sync() {
       <p class="hint">粘贴链接和导入清单可离线使用，无需安装这些组件。</p>`, null, '知道了');
   }
   pop('只读同步抖音收藏', scope + `
-    <p>请在独立浏览器窗口中登录抖音并进入收藏页。登录状态保存在本机，抖音收藏保持原样。</p>
+    <p>请在独立窗口登录抖音并进入收藏页。登录状态仅存本机，抖音收藏保持原样。</p>
     ${audio}
     <p class="hint">「抖音同步」显示上次成功读取的清单，历史作品仍在本机。读完清单后，即使转写尚未结束，也能回抖音定位。</p>
     <details><summary>如果浏览器无法启动</summary>
       ${browserSetup}
-    </details>`, () => launch($('#syncAudio').checked ? 'sync_audio' : 'sync'), '开始同步');
+    </details>`, () => {
+      if (!$('#syncAudio').checked) return launch('sync');
+      const limit = $('#syncTrackLimit').value;
+      if (!['1', '5', '10', '0'].includes(limit)) throw new Error('请选择本次联网媒体上限。');
+      return launch('sync_audio', [], {
+        trackLimit: Number(limit), combined: $('#syncCombined').checked, budgetMB: readBudget('#syncBudgetMB')
+      });
+    }, '开始同步');
+  $('#syncAudio').onchange = () => {
+    const enabled = $('#syncAudio').checked;
+    $('#syncMedia').hidden = !enabled;
+    $('#syncCombined').disabled = !enabled;
+    if (!enabled) {
+      $('#syncTrackLimit').value = '1';
+      $('#syncCombined').checked = false;
+      $('#syncBudgetMB').value = 1000;
+    }
+  };
 }
 
 function help() {
@@ -1338,17 +1436,20 @@ function help() {
     <b>添加收藏</b>
     <p>粘贴完整的抖音作品链接，或导入 UTF-8 编码的 CSV、JSON 清单。两种方式都能离线使用。链接只保存你提供的信息，标题和作者可以手动填。</p>
     <b>查视频内容</b>
-    <p>可以搜索正文、字幕和章节。章节只标主题，普通正文没有时间。同步时会自动索引清单提供的章节和字幕，也可勾选本机听写，处理有权保存的可用独立音轨。部分作品只有清单信息。</p>
+    <p>可查正文、字幕、章节和画面文字。同步时会索引清单提供的章节和字幕。部分作品只有清单信息。</p>
+    <b>画面文字</b>
+    <p>在支持画面识别的 Mac 上，点「自动索引」里的「立即索引本机资料」。本机模型听写短视频时，若未识别到有效中文语音，会尝试从画面识字。选「画面文字」可以单独查这些字。</p>
+    <p>${screenHint}</p>
     <b>按意思查</b>
-    <p>只记得大意时，选「按意思查」，用一句话描述主题。还记得作者可以填昵称，缩小查找范围。拾秒在本机按相关程度排列候选，时间取自字幕或章节。章节只能定位到章首，标题和正文没有对应时间。想核对原话，可在详情里查时间字幕。</p>
+    <p>只记得大意时，选「按意思查」，用一句话描述主题。还记得作者可以填昵称，缩小查找范围。拾秒在本机按相关程度排列候选。字幕可定位到原句，章节定位到章首，画面文字定位到相应画面附近。标题和正文没有对应时间。想核对原话，可在详情里查时间字幕。</p>
     <b>自动索引</b>
     <p>开启后，拾秒会立即同步并索引，以后每 12 小时执行一次。只在拾秒运行时执行，到期后重新启动会补跑。登录过期时请在独立窗口重新验证。只想读取本机资料，可直接点「立即索引本机资料」。</p>
     <b>回抖音看原作</b>
-    <p>命中时间字幕、章节或书签时，点「回抖音」可在独立浏览器中尝试定位，无需本机 MP4。自动定位需要 Playwright 和 Chromium。遇到登录验证或定位失败，可打开抖音原作，手动拖到标出的时间。</p>
+    <p>命中时间字幕、章节、画面文字或书签时，点「回抖音」可在独立浏览器中尝试定位，无需本机 MP4。自动定位需要 Playwright 和 Chromium。遇到登录验证或定位失败，可打开抖音原作，手动拖到标出的时间。</p>
     <b>离线播放</b>
     <p>关联本机 MP4 后，点击带时间的搜索结果可直接在拾秒播放。字幕可导入 SRT、VTT，也可用本机模型生成。</p>
     <b>整理与回看</b>
-    <p>点章节或字幕旁的「夹个书签」保存片段，无需本机视频。也可暂停本机视频夹书签。下次搜书签名就能回看。文件夹、标签和备注请点「保存整理」。</p>
+    <p>点章节、字幕或画面文字旁的「夹个书签」保存片段，无需本机视频。也可暂停本机视频夹书签。下次搜书签名就能回看。文件夹、标签和备注请点「保存整理」。</p>
     <b>数据范围</b>
     <p>整理和书签只保存在本机。手动同步、定时同步和回抖音定位需联网，不会修改平台收藏。仅处理你有权处理且平台授权的来源。备份不含登录信息、音视频文件和演示素材。</p>`,
     null, '知道了', '<button id="helpDemo">一键试用</button>');

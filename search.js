@@ -1,4 +1,4 @@
-/* 拾秒本地检索。时间只来自书签、字幕或章节，不能从普通文稿推断。 */
+/* 拾秒本地检索。只用书签、字幕、章节或画面文字已有的时间，不能从普通文稿推断。 */
 (() => {
   'use strict';
 
@@ -116,10 +116,10 @@
       const end = start !== null && Number.isFinite(cue?.end) && cue.end > start ? cue.end : null;
       best = {score, label, excerpt: excerpt(raw, hit.at), start, end, mark};
     }
-    // 文本得分在 80 到 140 之间。间隔 70 分，保证书签、字幕、章节、正文依次优先。
+    // 文本得分在 80 到 140 之间。间隔 70 分，保证书签、字幕、章节、画面文字、正文依次优先。
     if (field === 'all' || field === 'note') {
       const meta = d.meta || {};
-      for (const mark of list(meta.marks)) check(mark?.name, '书签', 210, mark, mark?.id ?? null);
+      for (const mark of list(meta.marks)) check(mark?.name, '书签', 280, mark, mark?.id ?? null);
       check(meta.note, '备注', 26);
       check(meta.folder, '文件夹', 20);
       for (const tag of list(meta.tags)) check(tag, '标签', 20);
@@ -128,9 +128,12 @@
     if (field === 'all' || field === 'author') check(d.author, '作者', 14);
     if (field === 'all') check(d.category, '分类', 4);
     if (field === 'all' || field === 'text') {
-      for (const cue of list(d.times)) check(cue?.text, '字幕', 140, cue, null, true);
-      for (const chapter of list(d.chapters)) check(chapter?.text, '章节', 70, chapter, null, true);
+      for (const cue of list(d.times)) check(cue?.text, '字幕', 210, cue, null, true);
+      for (const chapter of list(d.chapters)) check(chapter?.text, '章节', 140, chapter, null, true);
       check(d.transcript, '正文', 0, null, null, true);
+    }
+    if (field === 'all' || field === 'text' || field === 'screen') {
+      for (const cue of list(d.screen)) check(cue?.text, '画面文字', 70, cue, null, true);
     }
     return best;
   };

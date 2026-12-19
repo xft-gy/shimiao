@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import copy
+import hashlib
+import http.client
 import importlib.util
 import json
 import math
@@ -12,6 +14,7 @@ import secrets
 import shutil
 import subprocess
 import threading
+import time
 import uuid
 import webbrowser
 from contextlib import contextmanager
@@ -27,6 +30,7 @@ import douyin
 import timing
 import indexing
 import semantic
+import screen_text
 from catalog import DEMO_ID, check, parse_sub, text
 
 HERE = Path(__file__).resolve().parent
@@ -61,8 +65,33 @@ view = {}
 search_engine = semantic.Engine()
 
 
+def library_id():
+    # A local client can detect a wrong library without disclosing a home path.
+    return hashlib.sha256(os.path.normcase(str(DATA)).encode()).hexdigest()
+
+
+def release_skill():
+    """Ask only a matching, idle background server to yield to manual startup."""
+    conn = http.client.HTTPConnection("127.0.0.1", PORT, timeout=1)
+    try:
+        conn.request("GET", "/health")
+        health = json.loads(conn.getresponse().read(1024))
+        if not isinstance(health, dict) or not (
+            health.get("app") == "shimiao-community-v1"
+            and health.get("background") is True
+            and health.get("library") == library_id()
+        ):
+            return False
+        conn.request("POST", "/api/skill-release", b"{}", {"X-Shimiao": "1"})
+        return conn.getresponse().status == 200
+    except (OSError, ValueError, http.client.HTTPException):
+        return False
+    finally:
+        conn.close()
+
+
 @contextmanager
-def data_lock(directory: Path):
+def data_lock(directory: Path, *, handoff=False):
     """服务和备份恢复共用同一把进程锁。文件一直保留，避免删掉锁时产生竞态。"""
     try:
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -82,11 +111,29 @@ def data_lock(directory: Path):
                     handle.write(b"\0")
                     handle.flush()
                 handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+
+                def acquire():
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
             else:
                 import fcntl
 
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                def acquire():
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+            try:
+                acquire()
+            except OSError:
+                if not handoff or not release_skill():
+                    raise
+                for _ in range(60):
+                    time.sleep(0.1)
+                    try:
+                        acquire()
+                        break
+                    except OSError:
+                        continue
+                else:
+                    raise
         except OSError:
             raise SystemExit(
                 "无法锁定数据目录。请关闭使用此目录的拾秒服务或恢复任务，"
@@ -96,7 +143,7 @@ def data_lock(directory: Path):
         yield
 
 
-def init():
+def init(*, background=False):
     global shelf
     os.umask(0o077)
     for key in ("", "paired", "thumbs"):
@@ -114,7 +161,8 @@ def init():
             at="",
             demo=False,
         )
-    matches = indexing.match(shelf["items"], movie_for, lambda: False)
+    # Do not scan external media roots for a query. Explicit indexing still can.
+    matches = {} if background else indexing.match(shelf["items"], movie_for, lambda: False)
     _ready(matches)
     refresh()
 
@@ -167,6 +215,7 @@ def refresh():
     for key, row in chosen.items():
         demo = key == DEMO_ID
         row.setdefault("chapters", [])
+        row.setdefault("screen", [])
         row.setdefault("indexSource", "")
         row.setdefault("indexStatus", "")
         if row["times"]:
@@ -176,7 +225,7 @@ def refresh():
             live=key in online,
             local=False,
             full=bool(row["times"]),
-            hasText=bool(row["times"] or row["transcript"] or row["chapters"]),
+            hasText=bool(row["times"] or row["transcript"] or row["chapters"] or row["screen"]),
             sources=[],
             url=""
             if demo
@@ -226,7 +275,7 @@ def open_original(key, a, b):
     check(
         any(
             cue["start"] == a and cue["end"] == b
-            for group in (row["times"], row["chapters"], marks)
+            for group in (row["times"], row["chapters"], row.get("screen", []), marks)
             for cue in group
         )
         or any(
@@ -260,7 +309,7 @@ def open_original(key, a, b):
     return {"ok": True}
 
 
-def _save_audio(key, times, note, source="audio"):
+def _save_audio(key, times, note, source="audio", *, screen=None):
     with lock:
         if stop.is_set():
             raise InterruptedError
@@ -271,13 +320,15 @@ def _save_audio(key, times, note, source="audio"):
         row = dict(updated["items"][key], indexStatus=note)
         if times:
             row.update(times=times, indexSource=source)
+        if screen and not row.get("screen"):
+            row["screen"] = screen
         updated["items"][key] = row
         commit(updated)
         job["rev"] += 1
 
 
 def _listen(queue):
-    saved = failures = 0
+    saved = failures = visual = 0
     total = len(queue)
     for i, (key, track) in enumerate(queue.items(), 1):
         if stop.is_set():
@@ -320,13 +371,28 @@ def _listen(queue):
                 )
             continue
         failures = 0
-        _save_audio(key, times, "" if times else "未识别到有效中文语音", source)
+        screen = None
+        if not times and isinstance(track, Path) and not shelf["items"][key].get("screen") and screen_text.enabled():
+            report(label=f"本机视频没有有效语音，正在检查画面文字 {i}/{total}")
+            try:
+                screen = screen_text.scan(track, duration, stop.is_set)
+            except InterruptedError:
+                raise
+            except Exception:
+                # A missing compiler, codec or unsupported frame should not stop the queue.
+                screen = None
+        if screen:
+            _save_audio(key, [], "未识别到有效中文语音", source, screen=screen)
+            visual += 1
+        else:
+            _save_audio(key, times, "" if times else "未识别到有效中文语音", source)
         saved += bool(times)
     tail = "，其余没有可识别语音或暂不可用" if saved < total else ""
-    return f"听写完成 {saved}/{total} 条{tail}。", False
+    extra = f"另有 {visual} 条已定位画面文字。" if visual else ""
+    return f"听写完成 {saved}/{total} 条{tail}。{extra}", False
 
 
-def _sync(listen, *, combined=False, budget_mb=1000, local_only=False):
+def _sync(listen, *, combined=False, budget_mb=1000, local_only=False, track_limit=0):
     tracks = indexing.Tracks(combined) if listen and not local_only else None
     if not local_only:
         live = browser_session.sync(
@@ -351,11 +417,15 @@ def _sync(listen, *, combined=False, budget_mb=1000, local_only=False):
             )
             update.update(synced=list(incoming), at=live["at"])
             for k, x in incoming.items():
-                if not update["items"][k]["times"]:
-                    update["items"][k]["indexStatus"] = x.get("indexStatus", "")
+                row = update["items"][k]
+                if not row["times"] and not (
+                    row.get("screen") and row.get("indexStatus") == "未识别到有效中文语音"
+                ):
+                    row["indexStatus"] = x.get("indexStatus", "")
         _ready(matches)
         queue, imported, deferred = indexing.plan(
-            update, incoming, matches, tracks or {}, listen, budget_mb * 1_000_000
+            update, incoming, matches, tracks or {}, listen, budget_mb * 1_000_000,
+            track_limit=track_limit,
         )
         if stop.is_set():
             raise InterruptedError
@@ -370,7 +440,7 @@ def _sync(listen, *, combined=False, budget_mb=1000, local_only=False):
     if imported:
         msg += f" · 复用 {imported} 条本机字幕"
     if deferred:
-        msg += f" · {deferred} 条超出本次流量预算"
+        msg += f" · {deferred} 条超出本次条数或流量预算"
     if not queue:
         return msg + (" · 无新增可听写作品" if listen else ""), False
     # Authorization failures stop further network requests, not other local work.
@@ -412,7 +482,7 @@ def _schedule():
         schedule_once()
 
 
-def launch(mode, items):
+def launch(mode, items, *, combined=False, budget_mb=1000, track_limit=0):
     global job_thread
     check(not job["busy"], "已有任务运行中，请等它结束")
     syncing = mode in ("sync", "sync_audio", "auto")
@@ -449,7 +519,13 @@ def launch(mode, items):
                 report(label=msg, error=error)
                 return
             if syncing:
-                msg, error = _sync(mode == "sync_audio")
+                if mode == "sync_audio":
+                    msg, error = _sync(
+                        True, combined=combined, budget_mb=budget_mb,
+                        track_limit=track_limit,
+                    )
+                else:
+                    msg, error = _sync(False)
                 report(label=msg, error=error)
                 return
             elif mode == "refresh":
@@ -457,32 +533,9 @@ def launch(mode, items):
                     refresh()
                 msg = "已刷新本机资料"
             else:
-                saved = 0
-                for n, key in enumerate(items):
-                    if stop.is_set():
-                        break
-
-                    def tick(value, n=n):
-                        if stop.is_set():
-                            raise InterruptedError
-                        report(
-                            label=f"本机转写 {n + 1}/{len(items)} · {value}%",
-                            value=value,
-                        )
-
-                    try:
-                        times = timing.transcribe(movie_for(key), tick)
-                    except (RuntimeError, OSError, ValueError):
-                        continue
-                    if times and not stop.is_set():
-                        with lock:
-                            update = copy.deepcopy(shelf)
-                            update["items"][key]["times"] = times
-                            commit(update)
-                        saved += 1
-                msg = f"本机转写已完成 {saved}/{len(items)} 条"
-                if saved != len(items):
-                    msg += "，其余已停止、无语音或无法处理"
+                msg, error = _listen({key: movie_for(key) for key in items})
+                report(label=msg, error=error)
+                return
             report(label=msg, error=False)
         except Exception as e:
             if stop.is_set():
@@ -539,7 +592,15 @@ def edit(req):
     if action == "seek":
         check(len(ids) == 1)
         return open_original(ids[0], req.get("start"), req.get("end"))
-    if action in ("sync", "sync_audio", "refresh", "asr"):
+    if action == "sync_audio":
+        combined = req.get("combined", False)
+        budget = req.get("budgetMB", 1000)
+        check(type(combined) is bool and type(budget) is int and 100 <= budget <= 10000, "请检查本次流量和听写设置")
+        limit = req.get("trackLimit", 0)
+        check(type(limit) is int and limit in (0, 1, 5, 10), "请检查联网条数")
+        launch(action, ids, combined=combined, budget_mb=budget, track_limit=limit)
+        return {"ok": True}
+    if action in ("sync", "refresh", "asr"):
         if action == "asr":
             ids = [
                 k
@@ -613,6 +674,7 @@ def edit(req):
                         for group in (
                             item["times"],
                             item["chapters"],
+                            item.get("screen", []),
                             m.get("marks", []),
                         )
                         for cue in group
@@ -628,6 +690,7 @@ def edit(req):
                         item["local"]
                         or item["times"]
                         or item["chapters"]
+                        or item.get("screen")
                         or m.get("marks")
                     ),
                     "请检查起止时间是否在视频内",
@@ -676,6 +739,11 @@ class Handler(BaseHTTPRequestHandler):
             and self.headers.get("Sec-Fetch-Site") not in ("cross-site",)
         )
 
+    def touch(self):
+        # An open tab polls job status even if the user has left it idle.
+        if self.path not in ("/health", "/api/job", "/api/player"):
+            self.server.last_use = time.monotonic()
+
     def header(self, kind, n, status=200, extra=None):
         self.send_response(status)
         self.send_header("Content-Type", kind)
@@ -715,6 +783,7 @@ class Handler(BaseHTTPRequestHandler):
                 and self.headers.get("Sec-Fetch-Mode") == "navigate"
             ):
                 return self.send({}, status=403)
+            self.touch()
             if path in ("/", "/app.js", "/search.js", "/style.css"):
                 name = "index.html" if path == "/" else path[1:]
                 mime = {
@@ -724,7 +793,14 @@ class Handler(BaseHTTPRequestHandler):
                 }[name.split(".")[-1]]
                 return self.send((HERE / name).read_bytes(), mime + "; charset=utf-8")
             if path == "/health":
-                return self.send({"app": "shimiao-community-v1", "skill": 1})
+                return self.send(
+                    dict(
+                        app="shimiao-community-v1",
+                        skill=1,
+                        background=getattr(self.server, "background", False),
+                        library=library_id(),
+                    )
+                )
             if path.startswith("/api/"):
                 if self.headers.get("X-Shimiao") != "1":
                     return self.send({}, status=403)
@@ -834,6 +910,15 @@ class Handler(BaseHTTPRequestHandler):
         try:
             n = int(self.headers.get("Content-Length", 0))
             check(n > 0)
+            self.touch()
+            if self.path == "/api/skill-release" and getattr(
+                self.server, "background", False
+            ):
+                with lock:
+                    if job["busy"] or player_status["busy"]:
+                        return self.send({}, status=409)
+                    self.server.retire = True
+                return self.send({})
             if self.path == "/api/skill":
                 check(n <= 8192)
                 req = json.loads(self.rfile.read(n))
@@ -841,7 +926,9 @@ class Handler(BaseHTTPRequestHandler):
                     rows = view["items"]
                     meta = shelf["state"]["by"]
                 result = agent_search.handle(
-                    req, rows, meta,
+                    req,
+                    rows,
+                    meta,
                     lambda q, ids: search_engine.search(DATA, rows, q, ids),
                 )
                 with lock:
@@ -949,7 +1036,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send({"error": "保存失败，请检查本机磁盘和权限"}, status=500)
 
 
-def serve(open_browser):
+def serve(open_browser, *, background=False):
     try:
         srv = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
     except OSError:
@@ -958,6 +1045,22 @@ def serve(open_browser):
             "如需并行运行拾秒，请分别设置不同的 SHIMIAO_DATA 和 SHIMIAO_PORT。"
         ) from None
     with srv:
+        if background:
+            srv.background = True
+            srv.retire = False
+            srv.last_use = time.monotonic()
+            srv.timeout = 0.5
+            try:
+                while not srv.retire:
+                    srv.handle_request()
+                    if time.monotonic() - srv.last_use > 900 and not (
+                        job["busy"] or player_status["busy"]
+                    ):
+                        break
+            finally:
+                search_engine.close()
+                browser_session.shutdown()
+            return
         print("拾秒已启动", URL, "· 在本窗口按 Control + C 退出", flush=True)
         scheduler_exit.clear()
         schedule_once()
@@ -986,14 +1089,22 @@ if __name__ == "__main__":
     import argparse
 
     cli = argparse.ArgumentParser(description="拾秒 · 本机收藏夹")
-    cli.add_argument("--open", action="store_true", help="在默认浏览器中打开")
-    cli.add_argument(
+    mode = cli.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--skill",
+        action="store_true",
+        help="仅按需启动已有库，暂停自动任务，闲置 15 分钟退出",
+    )
+    mode.add_argument("--open", action="store_true", help="在默认浏览器中打开")
+    mode.add_argument(
         "--restore", type=Path, metavar="FILE", help="合并本机备份文件，然后退出"
     )
     args = cli.parse_args()
     os.umask(0o077)
-    with data_lock(DATA):
-        init()
+    if args.skill and not DB.is_file():
+        cli.exit(1, "尚未建立拾秒资料库，请先导入或同步收藏。\n")
+    with data_lock(DATA, handoff=not args.skill):
+        init(background=args.skill)
         if args.restore:
             restored = edit(
                 {
@@ -1003,4 +1114,4 @@ if __name__ == "__main__":
             )
             print("已合并", restored["count"], "条收藏")
         else:
-            serve(args.open)
+            serve(args.open, background=args.skill)

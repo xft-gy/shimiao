@@ -14,8 +14,8 @@ def seconds(value):
 
 def entry(key, label, text, start=None, end=None):
     fragment = f"#clip/{key}"
-    if label in ("字幕", "章节") and start is not None and end is not None:
-        code = "s" if label == "字幕" else "c"
+    if label in ("字幕", "章节", "画面文字") and start is not None and end is not None:
+        code = {"字幕": "s", "章节": "c", "画面文字": "v"}[label]
         fragment += f"/{code}/{seconds(start)}/{seconds(end)}"
     else:
         start = end = None
@@ -29,10 +29,12 @@ def context(rows, req):
     key, source = req.get("id"), req.get("source")
     a, b = req.get("start"), req.get("end")
     check(type(a) in (int, float) and type(b) in (int, float) and 0 <= a < b <= 1e8)
-    check(isinstance(key, str) and source in ("字幕", "章节"))
+    check(isinstance(key, str) and source in ("字幕", "章节", "画面文字"))
     row = next((r for r in rows if r["id"] == key), None)
     check(row is not None, "未找到作品")
-    cues = row["times"] if source == "字幕" else row["chapters"]
+    cues = row.get(
+        {"字幕": "times", "章节": "chapters", "画面文字": "screen"}[source], []
+    )
     text = next((c["text"] for c in cues if (c["start"], c["end"]) == (a, b)), None)
     if text is None and source == "字幕":
         text = next((t for x, y, t in semantic.windows(cues) if (x, y) == (a, b)), None)
@@ -72,7 +74,7 @@ def handle(req, rows, meta, search):
         r["id"]
         for r in visible
         if (kind == "all" or r["kind"] == "video")
-        and (kind != "timed" or r["times"] or r["chapters"])
+        and (kind != "timed" or r["times"] or r["chapters"] or r.get("screen"))
         and author.strip().lstrip("@").casefold() in r.get("author", "").casefold()
     }
     if not ids:
