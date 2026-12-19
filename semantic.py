@@ -11,6 +11,7 @@ import unicodedata
 from dataclasses import dataclass
 
 import setup_search
+import relevance
 
 DIM = 512
 
@@ -210,8 +211,19 @@ class Index:
         self.records = records
         self.texts = [clean(p.text) for p in records]
         self.matrix = matrix
+        self.evidence = relevance.Evidence(records)
 
-    def find(self, query, allowed, vector, variant=None, variant_vector=None):
+    def find(
+        self,
+        query,
+        allowed,
+        vector,
+        variant=None,
+        variant_vector=None,
+        paraphrase=None,
+        *,
+        timed_only=False,
+    ):
         # Score the selected library before limiting. A rare author should never
         # be hidden just because other creators filled the first page.
         key = clean(query)
@@ -220,24 +232,46 @@ class Index:
         pairs = {key[i : i + 2] for i in range(len(key) - 1)}
         scores = self.matrix @ vector
         other = self.matrix @ variant_vector if variant else None
+        expanded = self.matrix @ paraphrase if paraphrase is not None else None
+        info = self.evidence.prepare(query)
         best = {}
         for i, (passage, text, similarity) in enumerate(
             zip(self.records, self.texts, scores)
         ):
-            if passage.id not in allowed:
+            if passage.id not in allowed or (timed_only and passage.start is None):
                 continue
             if variant and variant[2] in text:
                 similarity = max(similarity, other[i] - 0.035)
                 text = text.replace(variant[2], variant[1])
-            score = float(similarity) + 0.28 * overlap(key, pairs, text)
+            if expanded is not None:
+                similarity = max(similarity, expanded[i] - 0.022)
+            if similarity < 0.32 and key not in text:
+                continue
+            phrase = overlap(key, pairs, text)
+            score = float(similarity) + (0.32 if phrase == 1 else 0.105 * phrase)
+            if score < 0.45:
+                continue
+            score += self.evidence.boost(info, i, passage)
             if passage.label == "标题":
-                score -= 0.055
+                score -= 0.09
             elif passage.label == "正文":
                 score -= 0.018
             if score >= 0.45 and (
                 passage.id not in best or score > best[passage.id][0]
             ):
                 best[passage.id] = (score, passage)
+        # Dense retrieval returns nearest neighbours even for unrelated queries.
+        # Keep literal phrases; otherwise do not show a page of weak guesses.
+        strongest = max((score for score, _ in best.values()), default=0)
+        if strongest < 0.58 and not any(key in clean(p.text) for _, p in best.values()):
+            return []
+        if (
+            re.fullmatch(r"[a-z0-9]+", key)
+            and re.search(r"[a-z]", key)
+            and re.search(r"[0-9]", key)
+            and strongest < 0.7
+        ):
+            best = {k: v for k, v in best.items() if key in clean(v[1].text)}
         ranked = sorted(best.values(), key=lambda pair: -pair[0])[:30]
         return [
             dict(
@@ -291,36 +325,55 @@ class Engine:
             with self._lock:
                 self._state = "error"
 
-    def search(self, directory, rows, query, ids):
+    def prepare(self, directory, rows):
+        """Start a local build without running a dummy search or downloading a model."""
         with self._lock:
-            if self._rows is not rows and self._state != "building":
-                if self._state == "error":
-                    # Report a failed build once. An explicit retry can start a new one.
-                    self._state = "off"
-                    return dict(state="error", done=0, total=0, hits=[])
-                if self._encoder is None and not setup_search.model_path().is_dir():
-                    return dict(state="off", done=0, total=0, hits=[])
-                self._state = "building"
-                self._done = self._total = 0
-                self._worker = threading.Thread(
-                    target=self._build,
-                    args=(directory, rows),
-                    name="local-search",
-                    daemon=True,
-                )
-                self._worker.start()
-            result = dict(
-                state=self._state, done=self._done, total=self._total, hits=[]
+            return self._prepare(directory, rows)
+
+    def _prepare(self, directory, rows):
+        if self._stop.is_set():
+            return dict(state="off", done=0, total=0, hits=[])
+        if self._rows is not rows and self._state != "building":
+            if self._state == "error":
+                # Report a failed build once. An explicit retry can start a new one.
+                self._state = "off"
+                return dict(state="error", done=0, total=0, hits=[])
+            if self._encoder is None and not setup_search.model_path().is_dir():
+                return dict(state="off", done=0, total=0, hits=[])
+            self._state = "building"
+            self._done = self._total = 0
+            self._worker = threading.Thread(
+                target=self._build,
+                args=(directory, rows),
+                name="local-search",
+                daemon=True,
             )
-            if self._state != "ready":
+            self._worker.start()
+        return dict(state=self._state, done=self._done, total=self._total, hits=[])
+
+    def search(self, directory, rows, query, ids, *, timed_only=False):
+        with self._lock:
+            result = self._prepare(directory, rows)
+            if result["state"] != "ready":
                 return result
             index = self._index
         try:
+            query = relevance.subject(query)
             variant = alternative(query)
+            reform = relevance.rewrite(query)
             with self._inference:
                 vector = self._encoder.encode([query])[0]
                 extra = self._encoder.encode([variant[0]])[0] if variant else None
-            result["hits"] = index.find(query, set(ids), vector, variant, extra)
+                paraphrase = self._encoder.encode([reform])[0] if reform else None
+            result["hits"] = index.find(
+                query,
+                set(ids),
+                vector,
+                variant,
+                extra,
+                paraphrase,
+                timed_only=timed_only,
+            )
         except Exception:
             result["state"] = "error"
         return result

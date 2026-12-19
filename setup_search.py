@@ -13,6 +13,7 @@ from pathlib import Path
 from urllib.request import urlopen
 
 ROOT = Path(__file__).resolve().parent
+REQUIREMENTS = ("numpy>=1.24,<3", "tokenizers>=0.20,<1", "onnxruntime>=1.18,<2")
 MODEL = "Xenova/bge-small-zh-v1.5"
 REVISION = "75c43b069aac4d136ba6bc1122f995fedcfd2781"
 # Relative path on Hugging Face, exact byte count, SHA-256.
@@ -136,18 +137,7 @@ def install():
         if sys.version_info < (3, 10):
             raise SystemExit("请使用 Python 3.10 或更高版本，建议 3.11 或 3.12。")
         venv.create(env, with_pip=True)
-    subprocess.run(
-        [
-            str(python),
-            "-m",
-            "pip",
-            "install",
-            "numpy>=1.24,<3",
-            "tokenizers>=0.20,<1",
-            "onnxruntime>=1.18,<2",
-        ],
-        check=True,
-    )
+    subprocess.run([str(python), "-m", "pip", "install", *REQUIREMENTS], check=True)
     subprocess.run(
         [str(python), "-B", str(ROOT / "setup_search.py"), "--model"], check=True
     )

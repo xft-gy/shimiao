@@ -41,6 +41,25 @@
       </div>
     </header>
     <div id="notice"></div>
+    <div id="setupIssue" hidden></div>
+    <section id="syncReview" aria-labelledby="reviewTitle" hidden>
+      <div class="reviewBody">
+        <strong id="reviewTitle"></strong>
+        <p id="reviewNote"></p>
+        <details>
+          <summary>查看同步明细</summary>
+          <p id="reviewCounts"></p>
+          <p>统计包含已归档的作品。网页可能没有加载全，未读到的作品也可能已取消收藏。请核对账号和收藏范围。</p>
+          <p>采用本次清单只调整本机「抖音同步」的范围。历史记录、字幕和书签都会保留，抖音上的收藏不受影响。</p>
+        </details>
+      </div>
+      <div class="reviewActions">
+        <button id="showMissing"></button>
+        <button id="acceptSync" hidden></button>
+        <button id="restoreSync" hidden>撤销采用</button>
+        <span class="hint" id="reviewWait" hidden>任务结束后可调整清单</span>
+      </div>
+    </section>
     <details id="coverage" hidden>
       <summary>
         <span>同步视频 <b id="covVideos"></b> 条</span>
@@ -52,7 +71,7 @@
           <span>仅清单 <b id="covMetadata"></b></span>
         </span>
       </summary>
-      <p>统计上次同步的抖音视频，含已归档作品，不受筛选影响。按时间字幕、章节、画面文字、正文、清单依次归类，每条只计一次。</p>
+      <p>统计本机「抖音同步」保留的视频，含已归档作品，不受筛选影响。按时间字幕、章节、画面文字、正文、清单依次归类，每条只计一次。</p>
       <p>章节可定位到主题。画面文字来自本机视频抽帧识别，时间和文字可能有误。正文可搜索，缺少播放时间。</p>
       <section id="covGaps" hidden>
         <strong>还有 <b id="covUntimed"></b> 条没有时间字幕</strong>
@@ -76,11 +95,12 @@
 
     <section id="start" hidden>
       <div>
-        <h2>从第一条收藏开始</h2>
-        <p>粘贴链接或导入清单，也可以直接同步抖音收藏。<br>想让拾秒以后自动更新，点「自动索引」设置一次即可。</p>
-        <div class="row">
-          <button id="paste" class="prime">粘贴链接</button>
-          <button id="import">导入清单</button>
+        <h2 id="startTitle"></h2>
+        <p id="startCopy"></p>
+        <div class="row startChoices">
+          <button id="startAuto" class="prime" aria-haspopup="dialog">设置自动同步</button>
+          <button id="startOnce" aria-haspopup="dialog">只同步一次</button>
+          <button id="demo">免登录试搜</button>
         </div>
       </div>
       <svg viewBox="0 0 236 158" fill="none" aria-hidden="true">
@@ -95,9 +115,11 @@
         <path d="M146 28H176V73L161 63L146 73Z" fill="#ffcb59"/>
         <path d="M21 4V24M11 14H31M211 97V109M205 103H217" stroke="#d8a53a" stroke-width="4" stroke-linecap="round"/>
       </svg>
-      <div class="try">
-        <button id="demo">一键试用</button>
-        <span>用虚构收藏试搜「批量改字幕」，无需登录。</span>
+      <div class="startLocal">
+        <span>本机资料</span>
+        <button id="paste" aria-haspopup="dialog">粘贴链接</button>
+        <button id="import" aria-haspopup="dialog">导入清单</button>
+        <button id="startOptions" aria-haspopup="dialog">索引设置</button>
       </div>
     </section>
 

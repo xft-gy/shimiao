@@ -53,6 +53,30 @@ header h1 { font-size: 28px; margin: 0; letter-spacing: -.04em; overflow-wrap: a
 
 .grow { flex: 1 }
 #notice { color: var(--mut); margin: 8px 0 22px; font-size: 13px }
+#syncReview {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 20px;
+  margin: -6px 0 20px;
+  padding: 14px 17px;
+  border-radius: 12px;
+  border: 1px solid #ead7a2;
+  background: #fff8e5;
+  color: #684907;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+#syncReview.accepted { color: #33534c; border-color: #d6e1db; background: #f4f7f5 }
+.reviewBody { flex: 1 1 360px; min-width: 0; overflow-wrap: anywhere }
+#reviewTitle { display: block; font-size: 15px }
+.reviewBody p { margin: 4px 0 0; line-height: 1.65 }
+.reviewBody details { margin-top: 6px }
+.reviewBody summary { width: fit-content; font-size: 13px }
+.reviewActions { display: flex; flex-wrap: wrap; gap: 7px; align-items: center }
+.reviewActions button { font-size: 13px; padding: 7px 11px }
+#showMissing { color: var(--green); font-weight: 600 }
+#reviewWait { flex-basis: 100% }
 #run { flex-wrap: wrap; background: #f9e9bc; border-radius: 8px; padding: 10px 14px; margin: 8px 0 15px }
 #runLabel { flex: 1 1 240px }
 #run .grow { flex: 0 }
@@ -188,10 +212,16 @@ summary { cursor: pointer; font-weight: 600 }
 #start h2 { font-size: clamp(24px, 2.4vw, 32px); margin: 0; letter-spacing: -.04em }
 #start p { line-height: 1.9; margin: 12px 0 24px; color: #52635f }
 #start svg { width: 100%; max-width: 268px; justify-self: center }
-#start .row button { font-size: 15px; padding: 10px 20px }
-.try { display: flex; grid-column: 1 / -1; align-items: center; gap: 14px; padding-top: 22px; border-top: 1px solid var(--line); color: var(--mut); font-size: 14px }
-#demo, #helpDemo { font-weight: 650; background: #fff1c9; border-color: #f8de96; color: #745200 }
-#demo:hover, #helpDemo:hover { background: #ffe296 }
+#start .startChoices { flex-wrap: wrap; gap: 6px 14px }
+#start .row button { font-size: 14px; padding: 10px 14px }
+#start .row button:not(.prime), .startLocal button { color: var(--green); border: none; padding: 7px 4px }
+#start .startChoices .prime { font-size: 15px; padding-inline: 20px }
+.startLocal { display: flex; flex-wrap: wrap; grid-column: 1 / -1; gap: 4px 18px; align-items: center; padding-top: 16px; border-top: 1px solid var(--line); color: var(--mut); font-size: 14px }
+#setupIssue { border-left: 3px solid var(--honey); padding: 3px 12px; font-size: 14px; line-height: 1.7; color: var(--mut); margin: -2px 0 20px; overflow-wrap: anywhere }
+#setupIssue b { color: var(--ink); margin-right: 4px; font-weight: 600 }
+#setupIssue code { color: var(--green); font-size: 13px; white-space: nowrap }
+#helpDemo { font-weight: 650; background: #fff1c9; border-color: #f8de96; color: #745200 }
+#helpDemo:hover { background: #ffe296 }
 #hero:focus-within { border-color: #79a799; box-shadow: 0 0 0 2px #d8ece3 }
 .check { border: 1px solid #96aba5; width: 18px; height: 18px; border-radius: 5px; display: grid; place-content: center; flex-shrink: 0 }
 .selected .check { background: var(--green); color: white; border-color: var(--green) }
@@ -237,6 +267,7 @@ mark { color: #694509; background: #ffe5a4; border-radius: 3px; padding: 0 1px }
 .audioOption p.hint { margin: 5px 0 }
 .audioOption > :last-child { margin-bottom: 0 }
 #form:has(#autoPlan) { width: min(540px, 94%) }
+#autoPlan .setupHint { margin-top: 0; padding: 10px 13px; border-radius: 10px; background: #fff6d9; color: #6e4a09; font-size: 13px }
 #autoPlan p.hint { margin: 6px 0 }
 #autoPlan details { margin: 10px 0 0; padding: 0; color: var(--green); background: none }
 #autoPlan summary { font-size: 13px; font-weight: 550 }
@@ -246,6 +277,8 @@ mark { color: #694509; background: #ffe5a4; border-radius: 3px; padding: 0 1px }
 #autoPlan [type=checkbox] { width: 17px; height: 17px; accent-color: var(--green); margin: 3px 0 0; flex-shrink: 0 }
 #autoPlan label:has([disabled]) { color: var(--mut) }
 #autoPlan #onlineMedia { margin-top: 12px; padding-top: 12px; border-top: 1px solid #d8e7de }
+#autoPlan #onlineMedia details label { margin-top: 13px }
+#autoPlan #mediaSummary { overflow-wrap: anywhere; line-height: 1.7 }
 #form .audioOption .budgetLine { align-items: center; flex-wrap: wrap; color: var(--mut); font-size: 13px; font-weight: 500; gap: 7px; margin: 7px 0 0 }
 #form .budgetLine input { width: 94px; height: auto; padding: 5px 8px; border-radius: 6px; margin: 0; background: white }
 #syncTrackLimit { width: auto; margin: 0; padding: 5px 8px; font-size: 13px; background: white }
@@ -290,6 +323,8 @@ mark { color: #694509; background: #ffe5a4; border-radius: 3px; padding: 0 1px }
   header, .bar { flex-wrap: wrap; gap: 7px }
   .headerButtons { gap: 6px; max-width: 100%; flex-wrap: wrap }
   #coverage { padding: 10px 12px; font-size: 13px }
+  #syncReview { padding: 11px 12px }
+  .reviewActions button { padding: 6px 9px }
   #coverage .ready { margin: 0 0 0 5px }
   #coverage .breakdown { display: flex; gap: 0 10px; margin-left: 16px; font-size: 12px }
   .gapCounts { display: grid }
@@ -302,9 +337,17 @@ mark { color: #694509; background: #ffe5a4; border-radius: 3px; padding: 0 1px }
   #start svg { width: 46%; grid-row: 1; max-width: 175px }
   #start h2 { font-size: 22px }
   #start p { font-size: 14px; line-height: 1.8; margin-bottom: 20px; text-wrap: pretty }
-  #start br { display: none }
-  #start .row button { font-size: 14px; padding: 9px 16px; flex: 1 }
-  .try { padding-top: 18px; font-size: 13px; gap: 12px }
+  #start .startChoices { justify-content: center }
+  #start .startChoices .prime { flex-basis: 100% }
+  .startLocal { padding-top: 12px; justify-content: space-between; gap: 2px 6px }
+  .startLocal span { display: none }
+  .startLocal button { font-size: 13px; padding: 8px 3px }
+  #setupIssue { font-size: 13px; padding-inline: 9px 0 }
+  #autoPlan label, #autoPlan .mainSwitch { font-size: 14px }
+  #autoPlan .setupHint { padding: 8px 10px }
+  #autoPlan .audioOption { margin: 10px 0 }
+  #autoPlan #onlineMedia { margin-top: 8px; padding-top: 8px }
+  #form:has(#autoPlan) .formBody { margin: 10px 0 }
   #query { padding: 6px 12px 0; gap: 7px }
   #query input { font-size: 16px }
   #query kbd { display: none }

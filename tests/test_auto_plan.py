@@ -31,6 +31,35 @@ def track(key, size, combined=False):
 
 
 class PolicyTests(unittest.TestCase):
+    def test_snapshot_keeps_original_baseline_across_different_partial_results(self):
+        base = [str(10000000 + n) for n in range(900)]
+        shelf = {"synced": base.copy(), "at": "old"}
+        first = [*base[:60], *(str(20000000 + n) for n in range(120))]
+        indexing.record_sync(shelf, first + [first[-1]], "first")
+        summary = indexing.sync_review(shelf)
+        self.assertEqual(summary["received"], 180)
+        self.assertEqual(summary["previous"], 900)
+        self.assertEqual(summary["missing"], 840)
+        self.assertEqual(summary["added"], 120)
+        self.assertEqual(summary["retained"], 1020)
+        self.assertTrue(summary["pending"])
+        self.assertFalse(summary["canRestore"])
+        # Replaying this exact observation changes neither ordering nor counts.
+        replay = json.loads(json.dumps(shelf))
+        indexing.record_sync(replay, first, "first")
+        self.assertEqual(replay, shelf)
+        indexing.record_sync(replay, [*first, B], "second")
+        again = indexing.sync_review(replay)
+        self.assertEqual(replay["syncSnapshot"]["baseline"], base)
+        self.assertEqual(again["baselineAt"], "old")
+        self.assertEqual(again["added"], 121)
+        self.assertEqual(again["missing"], 840)
+        self.assertEqual(again["retained"], 1021)
+        self.assertNotEqual(again["token"], summary["token"])
+        with self.assertRaises(ValueError):
+            indexing.record_sync(replay, [], "third")
+        self.assertEqual(again, indexing.sync_review(replay))
+
     def test_coverage_is_exclusive_and_scoped_to_current_videos(self):
         rows = {
             A: row(A, live=True, times=CUES, chapters=CUES, local=True),
@@ -233,6 +262,28 @@ class AutoPlanTests(unittest.TestCase):
         if req["enabled"]:
             self.wait_job()
 
+    def test_empty_speech_not_transferred_each_poll_and_prepares_search(self):
+        self.tracks = {A: track(A, 10)}
+        self.remote.return_value = []
+        with patch.object(server.search_engine, "prepare") as builder:
+            self.configure(speech=True)
+            self.assertEqual(self.remote.call_count, 1)
+            self.assertEqual(
+                server.shelf["items"][A]["indexStatus"], "未识别到有效中文语音"
+            )
+            builder.assert_called_once_with(server.DATA, server.view["items"])
+            server.init()
+            self.clock.now.return_value += timedelta(hours=12)
+            server.schedule_once()
+            self.wait_job()
+            self.assertEqual(self.remote.call_count, 1)
+            self.assertNotIn(A, server.shelf.get("audioBacklog", ()))
+            self.assertEqual(builder.call_count, 2)
+            self.remote.return_value = CUES
+            server._sync(True)
+            self.assertEqual(self.remote.call_count, 2)
+            self.assertEqual(server.shelf["items"][A]["times"], CUES)
+
     def test_enable_immediately_repeat_then_disable(self):
         server.schedule_once()
         self.sync.assert_not_called()
@@ -255,14 +306,155 @@ class AutoPlanTests(unittest.TestCase):
         self.assertEqual(self.sync.call_count, 1)
         server.schedule_once()
         self.wait_job()
-        self.assertEqual(server.shelf["synced"], [B])
-        self.assertEqual(server.view["coverage"]["videos"], 1)
-        self.assertFalse(server.allrows[A]["live"])
+        self.assertEqual(server.shelf["synced"], [B, A])
+        self.assertEqual(server.view["coverage"]["videos"], 2)
+        self.assertTrue(server.allrows[A]["live"])
+        self.assertTrue(server.allrows[A]["syncMissing"])
+        self.assertFalse(server.allrows[B]["syncMissing"])
+        self.assertIn("未读到", server.job["label"])
+        self.assertTrue(server.view["syncReview"]["pending"])
+        self.assertFalse(server.view["auto"]["paused"])
+        for _ in range(4):
+            server.schedule_once()
+        self.assertEqual(self.sync.call_count, 2)
         self.configure(enabled=False)
         self.clock.now.return_value += timedelta(days=2)
         server.schedule_once()
         self.assertEqual(self.sync.call_count, 2)
         self.assertFalse(server.view["auto"]["enabled"])
+
+    def test_local_readiness_for_retained_files_survives_a_partial_sync(self):
+        self.rows = [row(A), row(B)]
+        source = self.put(A + ".mp4")
+        server._sync(False)
+        self.assertEqual(server.view["coverage"]["localReady"], 1)
+        self.rows = [row(B)]
+        server._sync(False)
+        self.assertEqual(server.view["coverage"]["localReady"], 1)
+        self.assertTrue(server.allrows[A]["syncMissing"])
+        source.unlink()
+        self.rows = [row(A), row(B)]
+        server._sync(False)
+        self.assertEqual(server.view["coverage"]["localReady"], 0)
+
+    def test_missing_then_reappearing_keeps_annotations_without_fetching_absentees(
+        self,
+    ):
+        self.rows = [row(A), row(B, times=CUES), row(C, kind="article")]
+        server._sync(False)
+        server.edit(dict(action="edit", ids=[B], note="标记"))
+        server.edit(dict(action="mark", ids=[B], start=1, end=3, name="片段"))
+        self.rows = [row(C, kind="article"), row(D)]
+        self.tracks = {A: track(A, 1), D: track(D, 2)}
+        self.configure(speech=True)
+        self.remote.assert_called_once()
+        self.assertEqual(self.remote.call_args.args[0], self.tracks[D])
+        self.assertEqual(server.view["count"], 4)
+        self.assertEqual(server.view["coverage"]["timed"], 2)
+        self.assertEqual(server.view["coverage"]["videos"], 3)
+        observed = server.view["syncReview"]
+        self.assertTrue(observed["pending"])
+        server.init()
+        self.assertEqual(server.view["syncReview"], observed)
+        server._sync(True, local_only=True)
+        self.assertEqual(server.view["syncReview"], observed)
+        self.rows = [row(A), row(B), row(C, kind="article"), row(D)]
+        self.clock.now.return_value += timedelta(hours=12)
+        server.schedule_once()
+        self.wait_job()
+        self.assertEqual(self.remote.call_count, 2)
+        self.assertEqual(self.remote.call_args.args[0], self.tracks[A])
+        self.assertFalse(server.view["syncReview"]["pending"])
+        self.assertEqual(server.view["syncReview"]["missing"], 0)
+        self.assertEqual(server.view["coverage"]["timed"], 3)
+        self.assertEqual(server.shelf["state"]["by"][B]["marks"][0]["name"], "片段")
+        self.assertEqual(server.shelf["state"]["by"][B]["note"], "标记")
+        self.assertEqual(server.shelf["items"][B]["times"], CUES)
+        with self.assertRaises(ValueError):
+            server.edit(dict(action="accept_sync", token=observed["token"]))
+
+    def test_accept_and_restore_only_change_membership_not_items_or_plan(self):
+        self.rows = [row(A, times=CUES), row(B), row(C)]
+        self.configure()
+        self.rows = [row(B), row(D)]
+        server._sync(False)
+        req = dict(action="accept_sync", token=server.view["syncReview"]["token"])
+        before = server.DB.read_bytes()
+        for invalid in (None, "", "stale"):
+            with self.assertRaises(ValueError):
+                server.edit(dict(req, token=invalid))
+        for busy in (server.job, server.player_status):
+            with patch.dict(busy, busy=True), self.assertRaises(ValueError):
+                server.edit(req)
+        self.assertEqual(before, server.DB.read_bytes())
+        plan = server.view["auto"].copy()
+        accepted = server.edit(req)["syncReview"]
+        self.assertTrue(accepted["canRestore"])
+        self.assertFalse(accepted["pending"])
+        self.assertEqual(server.shelf["synced"], [B, D])
+        self.assertEqual(accepted["missing"], 2)
+        self.assertFalse(server.allrows[A]["live"])
+        self.assertTrue(server.allrows[A]["syncMissing"])
+        self.assertEqual(server.view["coverage"]["timed"], 0)
+        self.assertTrue(server.shelf["items"][A]["times"])
+        with self.assertRaises(ValueError):
+            server.edit(req)
+        server.init()
+        server._sync(False)
+        self.assertTrue(server.view["syncReview"]["canRestore"])
+        self.assertEqual(server.shelf["synced"], [B, D])
+        server.edit(dict(action="edit", ids=[A], note="后来补的备注"))
+        restore = dict(action="restore_sync", token=server.view["syncReview"]["token"])
+        restored = server.edit(restore)["syncReview"]
+        self.assertTrue(restored["pending"])
+        self.assertEqual(server.shelf["synced"], [B, D, A, C])
+        self.assertEqual(server.view["coverage"]["timed"], 1)
+        self.assertEqual(server.shelf["state"]["by"][A]["note"], "后来补的备注")
+        self.assertEqual(server.view["auto"], plan)
+        with self.assertRaises(ValueError):
+            server.edit(restore)
+
+    def test_reappearing_after_accept_and_new_loss_uses_the_new_baseline(self):
+        self.rows = [row(A), row(B), row(C)]
+        server._sync(False)
+        self.rows = [row(C)]
+        server._sync(False)
+        server.edit(
+            dict(action="accept_sync", token=server.view["syncReview"]["token"])
+        )
+        self.rows = [row(A), row(C)]
+        server._sync(False)
+        undo = server.view["syncReview"]
+        self.assertTrue(undo["canRestore"])
+        self.assertEqual(undo["missing"], 1)
+        self.assertEqual(server.shelf["synced"], [A, C])
+        self.rows = [row(A)]
+        server._sync(False)
+        self.assertEqual(server.view["syncReview"]["previous"], 2)
+        self.assertFalse(server.view["syncReview"]["canRestore"])
+        self.assertTrue(server.view["syncReview"]["pending"])
+        self.assertEqual(server.shelf["synced"], [A, C])
+        self.assertFalse(server.allrows[B]["live"])
+        with self.assertRaises(ValueError):
+            server.edit(dict(action="restore_sync", token=undo["token"]))
+
+    def test_empty_batch_keeps_pending_snapshot_and_pauses_plan(self):
+        self.rows = [row(A), row(B)]
+        self.configure()
+        self.rows = [row(A)]
+        server._sync(False)
+        pending = server.view["syncReview"]
+        self.rows = []
+        self.clock.now.return_value += timedelta(hours=12)
+        server.schedule_once()
+        self.wait_job()
+        self.assertTrue(server.job["error"])
+        self.assertTrue(server.view["auto"]["paused"])
+        self.assertEqual(server.view["syncReview"], pending)
+        self.assertEqual(server.shelf["synced"], [A, B])
+        self.clock.now.return_value += timedelta(hours=24)
+        server.schedule_once()
+        self.assertEqual(self.sync.call_count, 3)
 
     def test_library_and_remote_share_one_plan(self):
         self.rows = [row(k) for k in (A, B, C, D, E)]

@@ -10,6 +10,12 @@ import venv
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
+REQUIREMENTS = (
+    "playwright>=1.50,<2",
+    "faster-whisper>=1.2,<2",
+    "zhconv==1.4.3",
+    "huggingface-hub>=0.25,<3",
+)
 FILES = ("config.json", "model.bin", "tokenizer.json", "vocabulary.txt")
 MODEL = "Systran/faster-whisper-small"
 REVISION = "536b0662742c02347bc0e980a01041f333bce120"
@@ -59,6 +65,13 @@ def verify_model():
     print("本机听写模型已就绪。")
 
 
+def install_browser(python: Path):
+    if os.environ.get("SHIMIAO_USE_CHROME") != "1":
+        subprocess.run(
+            [str(python), "-m", "playwright", "install", "chromium"], check=True
+        )
+
+
 def install():
     if sys.version_info < (3, 10):
         raise SystemExit(
@@ -73,23 +86,8 @@ def install():
     )
     if not python.is_file():
         venv.create(env, with_pip=True)
-    subprocess.run(
-        [
-            str(python),
-            "-m",
-            "pip",
-            "install",
-            "playwright>=1.50,<2",
-            "faster-whisper>=1.2,<2",
-            "zhconv==1.4.3",
-            "huggingface-hub>=0.25,<2",
-        ],
-        check=True,
-    )
-    if os.environ.get("SHIMIAO_USE_CHROME") != "1":
-        subprocess.run(
-            [str(python), "-m", "playwright", "install", "chromium"], check=True
-        )
+    subprocess.run([str(python), "-m", "pip", "install", *REQUIREMENTS], check=True)
+    install_browser(python)
     subprocess.run(
         [str(python), "-B", str(ROOT / "setup_index.py"), "--model"], check=True
     )

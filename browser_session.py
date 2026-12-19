@@ -11,6 +11,8 @@ from queue import Empty, Queue
 import douyin
 import player
 
+COLLECTION_SOURCE = "builtin"
+
 
 class _Session(threading.Thread):
     def __init__(self):
@@ -141,3 +143,57 @@ def shutdown():
             worker.jobs.put(None)
     if worker and worker is not threading.current_thread():
         worker.join()
+
+
+def recover(data, candidates, stop, consume, *, profile_tag=""):
+    """One temporary page per batch. Leave any manually opened player untouched."""
+    import audio_index
+    import audio_recovery
+
+    def work(worker):
+        def canceled():
+            return stop() or worker.stopping.is_set()
+
+        temporary = worker.context is None
+        page = None
+        try:
+            if temporary:
+                page = worker.video_page(data)
+            else:
+                page = worker.context.new_page()
+            if profile_tag:
+                # A different or expired login must not be used for old work IDs.
+                douyin._check_stop(canceled)
+                page.goto(
+                    "https://www.douyin.com/user/self",
+                    wait_until="commit",
+                    timeout=20000,
+                )
+                for _ in range(24):
+                    douyin._check_stop(canceled)
+                    current = douyin._profile(page, data)
+                    if current:
+                        break
+                    page.wait_for_timeout(250)
+                if current != profile_tag:
+                    raise douyin.SyncError(
+                        "补查窗口与原收藏账号不一致或无法核对，已暂停补查。"
+                    )
+            for key, duration in candidates.items():
+                douyin._check_stop(canceled)
+                track, note = audio_recovery.lookup(page, key, duration, canceled)
+                if not consume(key, track, note):
+                    break
+        finally:
+            if temporary:
+                worker.close_browser()
+            elif page is not None:
+                with suppress(Exception):
+                    page.close()
+
+    try:
+        return _call(data, work)
+    except (audio_index.Pause, douyin.SyncError, InterruptedError):
+        raise
+    except Exception:
+        raise douyin.SyncError("补查原作品中断，已保存完成的字幕。") from None

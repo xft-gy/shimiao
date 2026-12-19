@@ -17,6 +17,7 @@ import threading
 import time
 import uuid
 import webbrowser
+from collections import Counter
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -162,13 +163,19 @@ def init(*, background=False):
             demo=False,
         )
     # Do not scan external media roots for a query. Explicit indexing still can.
-    matches = {} if background else indexing.match(shelf["items"], movie_for, lambda: False)
+    matches = (
+        {} if background else indexing.match(shelf["items"], movie_for, lambda: False)
+    )
     _ready(matches)
     refresh()
 
 
-def _ready(matches):
-    local_ready.clear()
+def _ready(matches, scanned=None):
+    if scanned is None:
+        local_ready.clear()
+    else:
+        # A partial site listing didn't recheck files for the other records.
+        local_ready.difference_update(scanned)
     local_ready.update(k for k, a in matches.items() if a.times or a.path)
 
 
@@ -195,8 +202,15 @@ def movie_for(key):
     return DATA / "paired" / (key + ".mp4")
 
 
+def missing_components():
+    flags = os.environ.get("SHIMIAO_SETUP_MISSING", "").split(",")
+    return [name for name in ("sync", "search", "asr") if name in flags]
+
+
 def refresh():
+    missing_setup = missing_components()
     online = set(shelf["synced"])
+    missing = set(shelf.get("syncSnapshot", {}).get("missing", ()))
     chosen = {}
     if shelf["demo"]:
         chosen[DEMO_ID] = dict(
@@ -223,9 +237,12 @@ def refresh():
         row.update(
             demo=demo,
             live=key in online,
+            syncMissing=key in missing,
             local=False,
             full=bool(row["times"]),
-            hasText=bool(row["times"] or row["transcript"] or row["chapters"] or row["screen"]),
+            hasText=bool(
+                row["times"] or row["transcript"] or row["chapters"] or row["screen"]
+            ),
             sources=[],
             url=""
             if demo
@@ -243,12 +260,16 @@ def refresh():
         at=shelf["at"],
         count=len(online),
         status="end" if shelf["at"] else "",
+        syncReview=indexing.sync_review(shelf),
         coverage=indexing.coverage(chosen, local_ready),
         auto=indexing.options(shelf),
         features=dict(
+            setupMissing=missing_setup,
+            onboard=os.environ.get("SHIMIAO_ONBOARD") == "1" and "auto" not in shelf,
             localSources=bool(indexing.roots()),
-            sync=importlib.util.find_spec("playwright") is not None,
-            asr=timing.available(),
+            sync="sync" not in missing_setup
+            and importlib.util.find_spec("playwright") is not None,
+            asr="asr" not in missing_setup and timing.available(),
             thumb=bool(FF),
         ),
     )
@@ -262,6 +283,9 @@ def report(**fields):
 def open_original(key, a, b):
     """Only accept existing times or a verified group of subtitle cues. The client cannot supply a destination."""
     row = allrows[key]
+    check(
+        not job.get("recovering"), "正在复核原作品的音轨，完成或停止后可以回抖音播放。"
+    )
     check(not job.get("reading"), "请等收藏清单读取完成。")
     check(not player_status["busy"], "正在打开原视频。")
     check(row["kind"] == "video" and not row["demo"], "请选择抖音视频。")
@@ -323,6 +347,8 @@ def _save_audio(key, times, note, source="audio", *, screen=None):
         if screen and not row.get("screen"):
             row["screen"] = screen
         updated["items"][key] = row
+        if key in shelf.get("audioBacklog", ()) and (times or "暂不可用" not in note):
+            updated["audioBacklog"] = [i for i in shelf["audioBacklog"] if i != key]
         commit(updated)
         job["rev"] += 1
 
@@ -372,7 +398,12 @@ def _listen(queue):
             continue
         failures = 0
         screen = None
-        if not times and isinstance(track, Path) and not shelf["items"][key].get("screen") and screen_text.enabled():
+        if (
+            not times
+            and isinstance(track, Path)
+            and not shelf["items"][key].get("screen")
+            and screen_text.enabled()
+        ):
             report(label=f"本机视频没有有效语音，正在检查画面文字 {i}/{total}")
             try:
                 screen = screen_text.scan(track, duration, stop.is_set)
@@ -392,9 +423,85 @@ def _listen(queue):
     return f"听写完成 {saved}/{total} 条{tail}。{extra}", False
 
 
-def _sync(listen, *, combined=False, budget_mb=1000, local_only=False, track_limit=0):
+def _recover_audio(candidates, remaining):
+    count = Counter()
+    failures = 0
+    interrupted = False
+
+    def receive(key, track, note):
+        nonlocal failures, remaining, interrupted
+        if stop.is_set():
+            raise InterruptedError
+        count["checked"] += 1
+        if not track:
+            _save_audio(key, [], note)
+            count["skipped"] += 1
+        elif track.combined:
+            count["skipped"] += 1
+        elif track.size > remaining:
+            count["deferred"] += 1
+        else:
+            remaining -= track.size
+            _, bad = _listen({key: track})
+            if shelf["items"][key]["times"]:
+                count["saved"] += 1
+                failures = 0
+            elif "暂不可用" in shelf["items"][key].get("indexStatus", ""):
+                failures += 1
+                count["failed"] += 1
+            elif bad:
+                count["failed"] += 1
+            else:
+                count["empty"] += 1
+                failures = 0
+            if bad or failures >= 3:
+                interrupted = True
+                return False
+        report(
+            label=f"补查独立音轨 {count['checked']}/{len(candidates)} · 已完成 {count['saved']} 条"
+        )
+        return remaining > 0
+
+    report(label=f"正在复核 {len(candidates)} 条旧清单的独立音轨", recovering=True)
+    try:
+        browser_session.recover(
+            DATA,
+            candidates,
+            stop.is_set,
+            receive,
+            profile_tag=shelf.get("profileTag", ""),
+        )
+    except audio_index.Pause:
+        interrupted = True
+    finally:
+        report(recovering=False)
+    msg = f"补查 {count['checked']} 条 · 新增时间字幕 {count['saved']} 条 · 跳过 {count['skipped']} 条"
+    if count["failed"]:
+        msg += f" · 未成功 {count['failed']} 条"
+    if count["empty"]:
+        msg += f" · 未识别到语音 {count['empty']} 条"
+    if count["deferred"]:
+        msg += f" · 超预算 {count['deferred']} 条"
+    if interrupted:
+        msg += " · 暂停补查，请检查原站访问权限或本机模型。"
+    return msg, interrupted
+
+
+def _sync(
+    listen,
+    *,
+    combined=False,
+    budget_mb=1000,
+    local_only=False,
+    track_limit=0,
+    recover=False,
+    automatic=False,
+):
     tracks = indexing.Tracks(combined) if listen and not local_only else None
     if not local_only:
+        source = browser_session.COLLECTION_SOURCE
+        if shelf.get("collectionSource", source) != source:
+            raise douyin.SyncError("请使用已关联原收藏来源的完整启动器。已保留原清单。")
         live = browser_session.sync(
             DATA,
             lambda n: report(label=f"已读取 {n} 条收藏"),
@@ -402,11 +509,25 @@ def _sync(listen, *, combined=False, budget_mb=1000, local_only=False, track_lim
             audio=tracks,
         )
         check(live.get("status") == "end" and live.get("items"), "清单不完整")
+        if live.get("source", "builtin") != source:
+            raise douyin.SyncError("收藏来源已变化，已保留原清单。")
+        known = shelf.get("profileTag")
+        if known and live.get("profileTag") != known:
+            raise douyin.SyncError(
+                "未能核对原账号或账号已变化，已保留原清单并暂停。请确认独立窗口中的抖音号。"
+            )
         rows = [catalog.normalize(x) for x in live["items"]]
         incoming = {x["id"]: x for x in rows}
+        if tracks:
+            tracks = {k: t for k, t in tracks.items() if k in incoming}
     else:
         incoming = dict(shelf["items"])
-    matches = indexing.match(incoming, movie_for, stop.is_set)
+    # Backfill never changes which items the website returned.
+    older = {}
+    if recover and listen and not local_only and not track_limit:
+        older = indexing.recovery_candidates(shelf, incoming)
+    scope = {**incoming, **older}
+    matches = indexing.match(scope, movie_for, stop.is_set)
     with lock:
         if stop.is_set():
             raise InterruptedError
@@ -415,33 +536,60 @@ def _sync(listen, *, combined=False, budget_mb=1000, local_only=False, track_lim
             catalog.merge(
                 update, {k: (x, {}) for k, x in incoming.items()}, online=True
             )
-            update.update(synced=list(incoming), at=live["at"])
+            update["collectionSource"] = source
+            if live.get("profileTag"):
+                update["profileTag"] = live["profileTag"]
+            indexing.record_sync(update, incoming, live["at"])
+            review = indexing.sync_review(update)
             for k, x in incoming.items():
                 row = update["items"][k]
-                if not row["times"] and not (
-                    row.get("screen") and row.get("indexStatus") == "未识别到有效中文语音"
-                ):
-                    row["indexStatus"] = x.get("indexStatus", "")
-        _ready(matches)
+                if row["times"]:
+                    continue
+                if row.get("indexStatus") == "未识别到有效中文语音":
+                    # Do not fetch the same music-only audio every twelve hours.
+                    # Manual listening and newly supplied local captions still work.
+                    same = row["duration"] == shelf["items"][k]["duration"]
+                    if automatic and tracks and same:
+                        tracks.pop(k, None)
+                    if row.get("screen") or (same and (automatic or not listen)):
+                        continue
+                row["indexStatus"] = x.get("indexStatus", "")
+            indexing.remember_audio(update, incoming, tracks or {})
         queue, imported, deferred = indexing.plan(
-            update, incoming, matches, tracks or {}, listen, budget_mb * 1_000_000,
+            update,
+            scope,
+            matches,
+            tracks or {},
+            listen,
+            budget_mb * 1_000_000,
             track_limit=track_limit,
         )
         if stop.is_set():
             raise InterruptedError
+        _ready(matches, scope)
         commit(update)
         job.update(reading=False, rev=job["rev"] + 1)
     if local_only:
         msg = f"已匹配 {len(matches)} 条本机资料"
     else:
-        count = sum(bool(x["chapters"]) for x in rows)
-        subtitle_count = sum(bool(x["times"]) for x in rows)
-        msg = f"已同步 {len(rows)} 条 · {count} 条带章节 · {subtitle_count} 条自带时间字幕"
+        count = sum(bool(x["chapters"]) for x in incoming.values())
+        subtitle_count = sum(bool(x["times"]) for x in incoming.values())
+        msg = f"本次读取 {review['received']} 条 · {count} 条带章节 · {subtitle_count} 条自带时间字幕"
+        if review["pending"]:
+            msg += (
+                f" · 另有 {review['missing']} 条本次未读到，已保留"
+                f" · 同步视图共 {review['retained']} 条"
+            )
     if imported:
         msg += f" · 复用 {imported} 条本机字幕"
     if deferred:
         msg += f" · {deferred} 条超出本次条数或流量预算"
-    if not queue:
+    check_missing = {
+        k: row["duration"]
+        for k, row in older.items()
+        if k not in queue and not update["items"][k]["times"]
+    }
+    if not queue and not check_missing:
         return msg + (" · 无新增可听写作品" if listen else ""), False
     # Authorization failures stop further network requests, not other local work.
     remote = {k: v for k, v in queue.items() if not isinstance(v, Path)}
@@ -452,6 +600,11 @@ def _sync(listen, *, combined=False, budget_mb=1000, local_only=False, track_lim
             note, bad = _listen(batch)
             msg += " · " + label + note
             error |= bad
+    remaining = budget_mb * 1_000_000 - sum(t.size for t in remote.values())
+    if check_missing and remaining > 0 and not error and not stop.is_set():
+        note, bad = _recover_audio(check_missing, remaining)
+        msg += " · " + note
+        error |= bad
     return msg, error
 
 
@@ -487,10 +640,16 @@ def launch(mode, items, *, combined=False, budget_mb=1000, track_limit=0):
     check(not job["busy"], "已有任务运行中，请等它结束")
     syncing = mode in ("sync", "sync_audio", "auto")
     prefs = indexing.options(shelf)
+    missing = missing_components()
+    if mode in ("sync", "sync_audio"):
+        check("sync" not in missing, "同步组件未就绪，请重新运行安装入口。")
     if syncing:
         check(not player_status["busy"], "请等原视频定位完成。")
     if mode in ("asr", "sync_audio"):
-        check(timing.available(), "请先安装转写依赖并配置本地模型")
+        check(
+            "asr" not in missing and timing.available(),
+            "请先安装转写依赖并配置本地模型",
+        )
     job.update(
         busy=True,
         reading=syncing,
@@ -505,23 +664,35 @@ def launch(mode, items, *, combined=False, budget_mb=1000, track_limit=0):
         try:
             if mode == "auto":
                 speech = prefs["speech"]
-                if speech and not timing.available():
+                if "sync" in missing:
+                    raise douyin.SyncError(
+                        "同步组件未就绪，自动索引已暂停。请重新运行安装入口。"
+                    )
+                if speech and ("asr" in missing or not timing.available()):
                     raise douyin.SyncError(
                         "本机听写模型不可用，自动索引已暂停，请检查模型设置。"
                     )
                 msg, failed = _sync(
-                    speech, combined=prefs["combined"], budget_mb=prefs["budgetMB"]
+                    speech,
+                    combined=prefs["combined"],
+                    budget_mb=prefs["budgetMB"],
+                    recover=prefs["recover"],
+                    automatic=True,
                 )
                 report(label=msg, error=failed)
                 return
             if mode == "local_index":
-                msg, error = _sync(timing.available(), local_only=True)
+                msg, error = _sync(
+                    "asr" not in missing and timing.available(), local_only=True
+                )
                 report(label=msg, error=error)
                 return
             if syncing:
                 if mode == "sync_audio":
                     msg, error = _sync(
-                        True, combined=combined, budget_mb=budget_mb,
+                        True,
+                        combined=combined,
+                        budget_mb=budget_mb,
                         track_limit=track_limit,
                     )
                 else:
@@ -553,6 +724,12 @@ def launch(mode, items, *, combined=False, budget_mb=1000, track_limit=0):
                     try:
                         auto = indexing.finished(prefs, failed or stop.is_set())
                         commit(dict(shelf, auto=auto))
+                        if (
+                            not auto["paused"]
+                            and "search" not in missing
+                            and not scheduler_exit.is_set()
+                        ):
+                            search_engine.prepare(DATA, view["items"])
                     except OSError:
                         shelf["auto"] = dict(prefs, paused=True)
                         refresh()
@@ -582,6 +759,20 @@ def edit(req):
         return {"ok": True}
     if action == "configure":
         return configure(req)
+    if action in ("accept_sync", "restore_sync"):
+        check(
+            not job["busy"] and not player_status["busy"],
+            "请先等当前任务结束或停止任务。",
+        )
+        updated = indexing.review_change(
+            shelf, req.get("token"), accept=action == "accept_sync"
+        )
+        commit(updated)
+        # A completed sync label may cite the count before this decision.
+        if not job["error"]:
+            job["label"] = ""
+        job["rev"] += 1
+        return {"ok": True, "syncReview": view["syncReview"]}
     if action == "retry_auto":
         check(indexing.options(shelf)["enabled"], "请先开启自动索引")
         launch("auto", [])
@@ -595,7 +786,10 @@ def edit(req):
     if action == "sync_audio":
         combined = req.get("combined", False)
         budget = req.get("budgetMB", 1000)
-        check(type(combined) is bool and type(budget) is int and 100 <= budget <= 10000, "请检查本次流量和听写设置")
+        check(
+            type(combined) is bool and type(budget) is int and 100 <= budget <= 10000,
+            "请检查本次流量和听写设置",
+        )
         limit = req.get("trackLimit", 0)
         check(type(limit) is int and limit in (0, 1, 5, 10), "请检查联网条数")
         launch(action, ids, combined=combined, budget_mb=budget, track_limit=limit)
@@ -929,7 +1123,9 @@ class Handler(BaseHTTPRequestHandler):
                     req,
                     rows,
                     meta,
-                    lambda q, ids: search_engine.search(DATA, rows, q, ids),
+                    lambda q, ids: search_engine.search(
+                        DATA, rows, q, ids, timed_only=req.get("kind") == "timed"
+                    ),
                 )
                 with lock:
                     if view["items"] is not rows:

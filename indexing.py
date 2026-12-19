@@ -1,8 +1,9 @@
-"""Local-first indexing policy. Only numbers, options and timestamps persist."""
+"""Local-first indexing and snapshot policy. Media handles never persist."""
 
 from __future__ import annotations
 
 import os
+import secrets
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -13,6 +14,7 @@ DEFAULTS = dict(
     enabled=False,
     speech=False,
     combined=False,
+    recover=False,
     budgetMB=1000,
     lastAt="",
     nextAt="",
@@ -42,7 +44,8 @@ def options(shelf):
 
 def settings(req, features):
     data = {k: req.get(k) for k in ("enabled", "speech", "combined", "budgetMB")}
-    for name in ("enabled", "speech", "combined"):
+    data["recover"] = req.get("recover", False)
+    for name in ("enabled", "speech", "combined", "recover"):
         catalog.check(type(data[name]) is bool, "请检查自动索引选项")
     size = data["budgetMB"]
     catalog.check(
@@ -54,6 +57,10 @@ def settings(req, features):
     catalog.check(
         not data["combined"] or (data["speech"] and features["sync"]),
         "处理合流视频需要浏览器和本机模型",
+    )
+    catalog.check(
+        not data["recover"] or (data["speech"] and features["sync"]),
+        "补查独立音轨需要同步组件和本机听写",
     )
     return {**DEFAULTS, **data}
 
@@ -76,6 +83,89 @@ def due(options, now=None):
     now = now or datetime.now()
     return not options["nextAt"] or options["nextAt"] <= now.isoformat(
         timespec="seconds"
+    )
+
+
+def record_sync(shelf, incoming, at):
+    """Merge a finished listing without interpreting an absent ID as a deletion.
+
+    "synced" is the working set, not necessarily the set the site just returned.
+    Store the previous ID snapshot and the missing IDs, never duplicate item bodies.
+    Keep the baseline fixed while incomplete pages are being reconciled.
+    """
+    received = dict.fromkeys(incoming)
+    catalog.check(received, "清单为空，已保留此前的同步记录")
+    previous = shelf["synced"]
+    old = shelf.get("syncSnapshot")
+    missing = [k for k in previous if k not in received]
+    accepted = False
+    # Preserve undo across restarts and subsequent polls of an accepted list.
+    # A *new* discrepancy is compared against the newly accepted scope.
+    if old and old["accepted"] and not missing:
+        missing = [k for k in old["missing"] if k not in received]
+        accepted = bool(missing)
+
+    active = list(received) if accepted else [*received, *missing]
+    if old and at == shelf["at"] and active == previous and missing == old["missing"]:
+        return
+    baseline, baseline_at = previous, shelf["at"]
+    if old and old["missing"] and (not old["accepted"] or accepted):
+        baseline, baseline_at = old["baseline"], old["baselineAt"]
+    shelf.update(
+        synced=active,
+        at=at,
+        syncSnapshot=dict(
+            baseline=baseline,
+            baselineAt=baseline_at,
+            missing=missing,
+            accepted=accepted,
+            token=secrets.token_hex(16),
+        ),
+    )
+
+
+def sync_review(shelf):
+    """Only expose counts and a revision token, not another copy of the list."""
+    if not shelf["synced"]:
+        return None
+    snap = shelf.get("syncSnapshot", {})
+    baseline = set(snap.get("baseline", shelf["synced"]))
+    missing = snap.get("missing", [])
+    retained = len(shelf["synced"])
+    accepted = snap.get("accepted", False)
+    return dict(
+        received=retained if accepted else retained - len(missing),
+        retained=retained,
+        previous=len(baseline),
+        added=len((set(shelf["synced"]) | set(missing)) - baseline),
+        missing=len(missing),
+        pending=bool(missing) and not accepted,
+        token=snap.get("token", ""),
+        at=shelf["at"],
+        baselineAt=snap.get("baselineAt", shelf["at"]),
+        canRestore=accepted,
+    )
+
+
+def review_change(shelf, token, *, accept):
+    """Return a new view membership only. Items and annotations remain intact."""
+    snap = shelf.get("syncSnapshot")
+    catalog.check(
+        snap
+        and snap["missing"]
+        and snap["token"] == token
+        and snap["accepted"] != accept,
+        "清单已变化，请刷新后再确认。",
+    )
+    if accept:
+        excluded = set(snap["missing"])
+        active = [k for k in shelf["synced"] if k not in excluded]
+    else:
+        active = [*shelf["synced"], *snap["missing"]]
+    return dict(
+        shelf,
+        synced=active,
+        syncSnapshot=dict(snap, accepted=accept, token=secrets.token_hex(16)),
     )
 
 
@@ -165,7 +255,9 @@ def plan(shelf, keys, matches, tracks, speech, budget, *, track_limit=0):
             continue
         if asset and asset.path:
             local.append((row["duration"], key, asset.path))
-        elif key in tracks:
+        elif key in tracks and not shelf.get("state", {}).get("by", {}).get(
+            key, {}
+        ).get("archive"):
             web.append((key, tracks[key]))
     # The URL of a short-lived remote track might expire during a long local job.
     # Process eligible small transfers first. Deduct the full advertised cost even on error.
@@ -189,3 +281,49 @@ def plan(shelf, keys, matches, tracks, speech, budget, *, track_limit=0):
     for k in queue:
         shelf["items"][k]["indexStatus"] = "等待听写，未完成时可再次索引"
     return queue, imported, deferred
+
+
+def recovery_candidates(shelf, incoming):
+    """Only formerly listed *separate audio* candidates. Never imported links."""
+    pending = set(shelf.get("audioBacklog", ()))
+    meta = shelf.get("state", {}).get("by", {})
+    candidates = {}
+    for key in shelf.get("synced", ()):
+        if key in incoming or meta.get(key, {}).get("archive"):
+            continue
+        row = shelf["items"][key]
+        if row.get("kind") != "video" or row.get("times"):
+            continue
+        if row.get("indexStatus") == "下次同步时可选本机听写":
+            candidates[key] = row
+        elif key in pending and row.get("indexStatus") in (
+            "等待听写，未完成时可再次索引",
+            "超出本次流量预算，留待下次同步",
+            "音轨或转写暂不可用，可在下次同步时重试",
+        ):
+            candidates[key] = row
+    return candidates
+
+
+def remember_audio(shelf, incoming, tracks):
+    """Store IDs only, and discard a stale hint on any contradictory response."""
+    prior = set(shelf.get("audioBacklog", ()))
+    prior.update(
+        key
+        for key in shelf["synced"]
+        if shelf["items"][key].get("indexStatus") == "下次同步时可选本机听写"
+    )
+    prior.difference_update(incoming)
+    for key, row in incoming.items():
+        track = tracks.get(key)
+        if (track is not None and not track.combined) or (
+            row.get("indexStatus") == "下次同步时可选本机听写"
+        ):
+            prior.add(key)
+    shelf["audioBacklog"] = [
+        key
+        for key in shelf["synced"]
+        if key in prior
+        and not shelf["items"][key].get("times")
+        and shelf["items"][key].get("indexStatus") != "未识别到有效中文语音"
+    ]

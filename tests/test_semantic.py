@@ -104,6 +104,25 @@ class IndexTests(unittest.TestCase):
             30,
         )
 
+    def test_prepare_without_query_and_shutdown(self):
+        import numpy as np
+        from unittest.mock import Mock
+
+        with tempfile.TemporaryDirectory() as folder:
+            engine = semantic.Engine()
+            self.addCleanup(engine.close)
+            encoder = engine._encoder = Mock()
+            encoder.encode.return_value = np.ones((1, semantic.DIM), dtype=np.float32)
+            data = Path(folder)
+            rows = [dict(id="A", title="山顶日出")]
+            self.assertEqual(engine.prepare(data, rows)["state"], "building")
+            engine._worker.join(timeout=5)
+            self.assertEqual(engine.prepare(data, rows)["state"], "ready")
+            encoder.encode.assert_called_once_with(["山顶日出"])
+            self.assertEqual(engine.search(data, rows, "日出", ["A"])["state"], "ready")
+            engine.close()
+            self.assertEqual(engine.prepare(data, rows)["state"], "off")
+
     def test_incremental_cache_and_library_change(self):
         import numpy as np
 

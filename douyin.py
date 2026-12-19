@@ -5,6 +5,7 @@ from __future__ import annotations
 import audio_index
 import catalog
 import indexing
+import hashlib
 import math
 import os
 import re
@@ -214,6 +215,28 @@ def _consume(collection: _Collection, request) -> bool | None:
     return collection.add(body, _cursor(cursors[0]) if cursors else None)
 
 
+def _back_to_favorites(page):
+    """After a successful sign-in Douyin can redirect to another tab of /self."""
+    if not _official(page.url, "/user/self"):
+        return False
+    if parse_qs(urlsplit(page.url).query).get("showTab") == ["favorite_collection"]:
+        return False
+    if not hasattr(page, "locator"):
+        return False
+    try:
+        return (
+            page.evaluate(r"""() => {
+            const header = document.body.innerText.slice(0, 800);
+            return /(?:^|\s)抖音号\s*[:：]\s*[\w.-]{2,64}(?=\s|$)/.test(header) &&
+                   !/(安全验证|登录验证|扫码登录|验证码登录|请完成验证|拖动滑块)/.test(header) &&
+                   !document.querySelector('dialog[open], [aria-modal=true], iframe[src*=captcha]');
+        }""")
+            is True
+        )
+    except Exception:
+        return False
+
+
 def _read(
     page, progress: Callable[[int], None], stop: Callable[[], bool], audio=None
 ) -> list[dict]:
@@ -232,6 +255,7 @@ def _read(
     page.goto(_HOME, wait_until="commit", timeout=20000)
     start = updated = time.monotonic()
     next_scroll = math.inf
+    check_return = start + 4
     while True:
         _check_stop(stop)
         if page.is_closed():
@@ -254,6 +278,12 @@ def _read(
         now = time.monotonic()
         if not collection.items and now - start >= 180:
             raise SyncError(_LOGIN)
+        if not collection.items and now >= check_return:
+            check_return = now + 3
+            if _back_to_favorites(page):
+                _check_stop(stop)
+                check_return = math.inf
+                page.goto(_HOME, wait_until="commit", timeout=20000)
         if now - start >= 480 or (collection.items and now - updated >= 32):
             raise SyncError("等待收藏分页超时，未替换本地清单。")
         if now >= next_scroll:
@@ -287,6 +317,31 @@ def open_context(playwright, data: Path):
         ) from None
 
 
+def account_tag(data: Path, label):
+    """Local consistency check from the public profile label, never login material."""
+    if not isinstance(label, str):
+        return ""
+    match = re.fullmatch(r"\s*抖音号\s*[:：]\s*([A-Za-z0-9._-]{2,64})\s*", label)
+    if not match:
+        return ""
+    return hashlib.sha256((str(data.resolve()) + "\n" + match[1]).encode()).hexdigest()
+
+
+def _profile(page, data):
+    if not _official(page.url, "/user/self") or not hasattr(page, "locator"):
+        return ""
+    try:
+        # Read only a short, visible account label at the head of the profile.
+        label = page.evaluate(r"""() => {
+            const source = document.body.innerText.slice(0, 800);
+            const m = source.match(/(?:^|\s)(抖音号\s*[:：]\s*[\w.-]{2,64})(?=\s|$)/);
+            return m?.[1] || '';
+        }""")
+    except Exception:
+        return ""
+    return account_tag(data, label)
+
+
 def fetch(
     data: Path,
     progress: Callable[[int], None] = lambda n: None,
@@ -314,12 +369,14 @@ def fetch(
                     _check_stop(stop)
                     page = ctx.pages[0] if ctx.pages else ctx.new_page()
                     items = _read(page, progress, stop, staged)
+                    identity = _profile(page, data)
                 finally:
                     ctx.close()
         else:
             page = context.new_page()
             try:
                 items = _read(page, progress, stop, staged)
+                identity = _profile(page, data)
             finally:
                 if not page.is_closed():
                     page.close()
@@ -336,6 +393,7 @@ def fetch(
         audio.update(staged)
     return {
         "items": items,
+        **({"profileTag": identity} if identity else {}),
         "status": "end",
         "at": datetime.now().isoformat(timespec="seconds"),
     }

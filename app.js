@@ -23,6 +23,7 @@ function seconds(input) {
 const icons = {
   all: 'M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z',
   live: 'M5 3h14v18l-7-5-7 5Z',
+  missing: 'M12 8v4l3 2M3 5v5h5M3 10a9 9 0 1 1 1 7',
   imported: 'M4 15v5h16v-5M12 16V3M7 11l5 5 5-5',
   pin: 'm12 3 3 6 6 1-4.5 4.5 1 6.5-5.5-3-5.5 3 1-6.5L3 10l6-1Z',
   seen: 'M21 12a9 9 0 1 1-4-7.5M7 11l5 5L22 5',
@@ -41,6 +42,7 @@ const icon = name => `<svg width="18" height="18" viewBox="0 0 24 24" fill="none
 const views = {
   all: ['全部记录', () => true],
   live: ['抖音同步', d => d.live],
+  missing: ['本次未读到', d => d.syncMissing],
   imported: ['本地导入', d => d.imported && !d.demo],
   marks: ['片段书签', d => d.meta.marks?.length],
   pin: ['稍后看', d => d.meta.pin],
@@ -59,6 +61,7 @@ let data, docs = [], files = {}, state, page = 'all', folder = '', scope = 'all'
 let batch = false, hits = [], active, clip, stopAt = null;
 let waiting, toastTimer, lastJob = -1, polling = false;
 let currentJob = {}, dismissed, pollAgain = false;
+let reviewBusy = false, loadNumber = 0, appliedLoad = 0;
 let reading = false, playerBusy = false, playerTimer;
 let semantic, composing = false;
 const chosen = new Set();
@@ -125,7 +128,12 @@ async function act(action, args = {}) {
 }
 
 async function load() {
-  data = await api('/api/list');
+  // 快速采纳或撤回时，较早开始的轮询可能更晚返回。
+  const request = ++loadNumber;
+  const fresh = await api('/api/list');
+  if (request < appliedLoad) return;
+  appliedLoad = request;
+  data = fresh;
   docs = data.items;
   for (const d of docs) {
     d.times ??= [];
@@ -134,7 +142,17 @@ async function load() {
     d.hasText = !!(d.hasText || d.times.length || d.chapters.length || d.screen.length || d.transcript);
   }
   files = Object.fromEntries(docs.map(d => [d.id, d]));
-  for (const id of chosen) if (!files[id]) chosen.delete(id);
+  for (const id of chosen) {
+    const row = files[id];
+    if (!row || (page === 'live' && !row.live) || (page === 'missing' && !row.syncMissing)) {
+      chosen.delete(id);
+    }
+  }
+  if (page === 'missing' && !data.syncReview?.missing) {
+    page = 'live';
+    chosen.clear();
+    batch = false;
+  }
   $('#loading').hidden = true;
   updateCoverage();
   setState(data.state);
@@ -168,8 +186,10 @@ function statusBar(job) {
   if ($('#runLabel').textContent !== label) $('#runLabel').textContent = label;
   $('#stop').hidden = !job.busy;
   $('#dismiss').hidden = !!job.busy;
-  $('#retryAuto').hidden = job.busy || !data.auto?.enabled || !(data.auto.paused ?? job.error);
-  $('#sync').disabled = job.busy;
+  const canRetry = data.features.sync && (!data.auto?.speech || data.features.asr);
+  $('#retryAuto').hidden = !canRetry || job.busy || !data.auto?.enabled || !(data.auto.paused ?? job.error);
+  $('#sync').disabled = $('#startAuto').disabled = $('#startOnce').disabled = !!job.busy;
+  updateReviewActions();
   updateAutoActions();
   // 定时任务可在网页打开期间由服务端发起。空闲时只查看任务状态。
   waiting = setTimeout(poll, job.busy ? 1400 : data.auto?.enabled ? 6000 : 30000);
@@ -217,9 +237,16 @@ async function launch(action, ids = [], options = {}) {
   await poll();
 }
 
-const browserSetup = `<p>在启动拾秒的 Python 环境中安装 Playwright 和 Chromium，然后重启拾秒。</p>
-  <pre>python -m pip install playwright
-python -m playwright install chromium</pre>`;
+const installer = /Mac/.test(navigator.platform) ? '双击 <code>setup-auto.command</code>'
+  : /Win/.test(navigator.platform) ? '双击 <code>setup-auto.bat</code>'
+    : '运行 <code>python3 -B setup_auto.py</code>';
+const setupGuide = `在启动窗口按 Ctrl + C 退出拾秒，再到解压目录${installer}，补齐缺少的组件。`;
+const browserSetup = `<p>${setupGuide}</p>
+  <details><summary>手动配置浏览器</summary>
+    <p>在启动拾秒的 Python 环境中安装 Playwright 和 Chromium，然后重启拾秒。</p>
+    <pre>python -m pip install playwright
+python -m playwright install chromium</pre>
+  </details>`;
 
 function seekButton(d, cue) {
   if (d.demo || d.kind !== 'video' || !Number.isFinite(cue?.start) || cue.start < 0 ||
@@ -253,6 +280,7 @@ function playerStatus(result, d, start) {
   if (playerBusy !== !!result.busy) {
     playerBusy = !!result.busy;
     updateSeekButtons();
+    updateReviewActions();
   }
   const message = result.label || (playerBusy ? '正在打开抖音原作…' : '请查看独立浏览器窗口');
   box.dataset.id = d.id;
@@ -520,8 +548,9 @@ function side() {
     counts.set(key, (counts.get(key) || 0) + 1);
   }
   $('#views').innerHTML = Object.entries(views).map(([key, [name, fn]]) => {
-    const count = key === 'archive' ? docs.length - visible.length : visible.filter(fn).length;
-    if (key === 'demo' && !count && page !== key) return '';
+    const count = key === 'archive' ? docs.length - visible.length :
+      key === 'missing' ? docs.filter(fn).length : visible.filter(fn).length;
+    if ((key === 'demo' || key === 'missing') && !count && page !== key) return '';
     return `<button class="${page === key ? 'on' : ''}" data-view="${key}">
         ${icon(key)}${name}<b>${count}</b>
       </button>`;
@@ -534,7 +563,7 @@ function side() {
 }
 
 function selectedView(d) {
-  if (d.meta.archive && page !== 'archive') return false;
+  if (d.meta.archive && page !== 'archive' && page !== 'missing') return false;
   return page === 'folder' ? d.meta.folder === folder : views[page][1](d);
 }
 
@@ -546,7 +575,61 @@ function filterOK(d) {
   }[filter.value];
 }
 
-// 覆盖情况以最近一次同步的视频为准，不使用当前搜索结果推算。
+function updateReviewActions() {
+  const busy = currentJob.busy || playerBusy;
+  const locked = !!busy || reviewBusy || !data?.syncReview?.token;
+  $('#acceptSync').disabled = $('#restoreSync').disabled = locked;
+  $('#reviewWait').hidden = !busy;
+}
+
+function renderReview() {
+  const review = data.syncReview;
+  const box = $('#syncReview');
+  box.hidden = !['all', 'live', 'missing'].includes(page) || !(review?.pending || review?.canRestore);
+  if (box.hidden) return;
+  const {received, missing, pending, previous, added, retained, baselineAt, at} = review;
+  box.classList.toggle('accepted', !pending);
+  $('#reviewTitle').textContent = pending
+    ? `本次读到 ${received} 条，另有 ${missing} 条未读到`
+    : `「抖音同步」已采用本次的 ${received} 条`;
+  $('#reviewNote').textContent = pending
+    ? `「抖音同步」仍保留 ${retained} 条（含归档）。采用本次清单后，未读到的作品只留在本机历史记录中。`
+    : `其余 ${missing} 条仍保存在「全部记录」或「归档」。撤销后，${retained + missing} 条都会回到同步清单。`;
+  const baseline = scheduleTime(baselineAt);
+  const current = scheduleTime(at);
+  $('#reviewCounts').textContent = [
+    `${baseline ? baseline + ' ' : ''}原有 ${previous} 条`, `较基线新增 ${added} 条`,
+    `${current ? current + ' ' : ''}读到 ${received} 条`
+  ].join('　·　');
+  $('#showMissing').textContent = page === 'missing' ? '返回抖音同步' : `查看未读到的 ${missing} 条`;
+  $('#acceptSync').textContent = `采用这 ${received} 条`;
+  $('#acceptSync').hidden = !pending;
+  $('#restoreSync').hidden = !review.canRestore;
+  updateReviewActions();
+}
+
+async function changeSync(action) {
+  const review = data?.syncReview;
+  const adopt = action === 'accept_sync';
+  if (reviewBusy || currentJob.busy || playerBusy || !review?.token ||
+      !(adopt ? review.pending : review.canRestore)) return;
+  reviewBusy = true;
+  updateReviewActions();
+  try {
+    await act(action, {token: review.token});
+    await load();
+    notify(adopt ? '已采用本次同步清单，全部历史记录已保留。' : '已撤销采用，恢复了此前保留的作品。');
+  } catch (error) {
+    // 清单可能已在其他窗口更新。刷新后由用户重新判断，不自动重提。
+    await load().catch(() => {});
+    showError(error);
+  } finally {
+    reviewBusy = false;
+    updateReviewActions();
+  }
+}
+
+// 覆盖情况以本机同步清单保留的视频为准，不使用当前搜索结果推算。
 function updateCoverage() {
   $('#auto').disabled = false;
   $('#autoFlag').hidden = !data.auto?.enabled;
@@ -654,7 +737,7 @@ function semanticResults(group, term) {
   }
   if (semantic.state === 'off') {
     return message('还没安装「按意思查」',
-      '在拾秒目录运行 <code>setup-search.command</code>（Mac）或 <code>setup-search.bat</code>（Windows）。<br>关键词查找仍可使用。', retry);
+      setupGuide + '<br>关键词查找仍可使用。', retry);
   }
   if (semantic.state !== 'ready') {
     return message('本机暂时无法按意思查找', '请检查本机搜索组件后重试。关键词查找仍可使用。', retry);
@@ -664,9 +747,53 @@ function semanticResults(group, term) {
     message('没有找到相关内容', '试试换个说法，或放宽筛选范围。', keywords);
 }
 
+// 有完整安装、部分组件未装好、仅运行基础版三种入口。新库只突出当前能做的一件事。
+function setupIssues() {
+  const labels = {sync: '同步抖音', asr: '自动听写', search: '按意思查'};
+  const missing = data.features.setupMissing || [];
+  return Object.keys(labels).filter(key => missing.includes(key)).map(key => labels[key]);
+}
+
+function renderWelcome(empty) {
+  const {sync, asr} = data.features;
+  const planned = data.auto?.enabled;
+  const missing = setupIssues();
+  const issue = $('#setupIssue');
+  issue.hidden = !missing.length && (!empty || sync);
+  if (!issue.hidden) {
+    const prefix = missing.length ? `<b>${missing.join('、')}暂不可用。</b>`
+      : '<b>想同步抖音收藏？</b>';
+    issue.innerHTML = prefix + setupGuide;
+  }
+
+  $('.headerButtons').hidden = empty && !planned;
+  $('#badge').hidden = empty;
+  if (!empty) return;
+  $('#heading').textContent = '我的收藏';
+  $('#notice').textContent = '收藏保存在这台电脑上，导入清单无需登录。';
+  const canStart = sync && !planned;
+  $('#startAuto').hidden = $('#startOnce').hidden = !canStart;
+  $('#startOptions').hidden = !!planned;
+  $('#demo').classList.toggle('prime', !canStart && !planned);
+  if (planned) {
+    $('#startTitle').textContent = data.auto.paused ? '自动同步已暂停' : '已设置自动同步';
+    $('#startCopy').textContent = data.auto.paused ? '在「自动索引」里检查计划，或先用示例试搜。'
+      : '收藏读入后会显示在这里。等待时，可以先试搜示例视频。';
+  } else if (sync) {
+    $('#startTitle').textContent = '查收藏夹，找到那一段';
+    $('#startCopy').textContent = asr
+      ? '登录抖音，搜收藏里的标题和内容，有时间字幕就能定位到那句话。'
+      : '可以先同步收藏清单，查标题、章节和已有字幕。';
+  } else {
+    $('#startTitle').textContent = '试试在视频里搜一句话';
+    $('#startCopy').textContent = '用示例视频搜「批量改字幕」，看看这句话出现在第几秒。';
+  }
+}
+
 function draw() {
   if (!data) return;
   side();
+  renderReview();
   const group = docs.filter(selectedView);
   $('#heading').textContent = page === 'folder' ? folder : views[page][0];
   $('#badge').textContent = group.length;
@@ -678,14 +805,13 @@ function draw() {
   $('#add').hidden = empty;
   if (empty || scope !== 'semantic') stopSemantic();
   $('#export').disabled = !docs.some(d => !d.demo) && !state.folders.length;
-  if (empty) {
-    $('#notice').textContent = '数据保存在本机。离线导入无需登录或安装额外组件。';
-    return;
-  }
+  renderWelcome(empty);
+  if (empty) return;
 
-  const syncDate = data.at ? String(data.at).slice(0, 16).replace('T', ' ') : '';
+  const syncDate = String(data.syncReview?.at || data.at || '').slice(0, 16).replace('T', ' ');
   const hints = {
-    live: syncDate ? '上次同步 ' + syncDate : '上次成功读取的抖音收藏',
+    live: syncDate ? '最近读取 ' + syncDate + '　·　已归档的作品单独显示' : '本机保留的抖音同步清单',
+    missing: '含已归档作品。未读到不代表已取消收藏',
     imported: '由链接或清单导入，也可同时出现在抖音同步中',
     demo: '虚构演示，点击时间即可播放对应片段',
     archive: '归档只影响本机视图，抖音收藏保持原样',
@@ -826,6 +952,8 @@ function card({d, hit}, index) {
       <div class="title">${highlight(title.slice(0, 160))}</div>
       <div class="meta">
         ${d.demo ? pill('虚构演示', 'gold') : ''}
+        ${d.syncMissing ? pill('本次未读到', 'gold') : ''}
+        ${page === 'missing' && m.archive ? pill('已归档') : ''}
         ${d.author ? `<span>${esc(d.author)}</span>` : ''}
         <span>${types[d.kind]}</span>
         ${d.times.length ? pill(subtitleSource(d)) : ''}
@@ -1082,7 +1210,7 @@ function detail(d, h) {
   const labels = {pin: ['稍后看', '移出稍后看'], seen: ['标为已看完', '标为未看'], archive: ['归档', '移出归档']};
   const url = !d.demo && d.url && workUrl(d.url);
   const source = d.demo ? '虚构演示' : [d.live && '抖音同步', d.imported && '本地导入'].filter(Boolean).join('、') || '历史同步';
-  const lead = [d.author, source, d.category].filter(Boolean).join('　·　');
+  const lead = [d.author, source, d.syncMissing && '本次未读到', d.category].filter(Boolean).join('　·　');
   $('#panel').innerHTML = `<div class="phead">
       <strong>收藏详情</strong><div class="grow"></div>
       ${url ? `<a class="btn" target="_blank" rel="noreferrer noopener" href="${esc(url)}">抖音原作 ↗</a>` : ''}
@@ -1228,9 +1356,12 @@ dlog.onclose = () => {
   active = null;
 };
 
-const modelSetup = `<p>在启动拾秒的 Python 环境中安装转写依赖。</p>
-  <pre>python -m pip install faster-whisper zhconv</pre>
-  <p>准备好本地 faster-whisper 模型，将环境变量 <code>SHIMIAO_MODEL</code> 设为模型目录的完整路径，然后重启拾秒。</p>`;
+const modelSetup = `<p>${setupGuide}</p>
+  <details><summary>手动配置本机听写</summary>
+    <p>在启动拾秒的 Python 环境中安装转写依赖。</p>
+    <pre>python -m pip install faster-whisper zhconv</pre>
+    <p>准备本地 faster-whisper 模型，将环境变量 <code>SHIMIAO_MODEL</code> 设为模型目录的完整路径，然后重启拾秒。</p>
+  </details>`;
 
 function askAsr(ids) {
   ids = ids.filter(i => files[i].local && !files[i].full);
@@ -1284,39 +1415,64 @@ function readBudget(id) {
   return budget;
 }
 
-function autoSettings() {
+function offerSetup() {
+  const {onboard, sync, asr} = data.features;
+  if (!onboard || !sync || !asr || setupIssues().length || docs.length || data.auto?.enabled || currentJob.busy ||
+      location.hash || form.open || dlog.open) return;
+  // 只提示一次。刷新页面、轮询或取消都不能替用户开启计划。
+  try {
+    if (sessionStorage.getItem('shimiao-setup-shown')) return;
+    sessionStorage.setItem('shimiao-setup-shown', '1');
+  } catch {
+    // 浏览器可能禁用会话存储，当前页面仍只在首次加载时提示。
+  }
+  autoSettings(true, true);
+}
+
+function autoSettings(start = false, onboard = false) {
   const plan = data.auto || {};
   const {sync, asr, localSources} = data.features;
-  const canConfigure = sync || asr || plan.enabled || plan.speech;
+  const canConfigure = sync || plan.enabled;
+  const enable = sync && (plan.enabled || start === true);
   const ready = data.coverage?.localReady || 0;
   const localNote = ready ? `同步视频中有 ${ready} 条本机资料待处理。` : '';
   const planInfo = `<section id="autoPlan">
-    <label class="mainSwitch">
-      <input id="autoEnabled" type="checkbox" ${plan.enabled ? 'checked' : ''} ${!sync && !plan.enabled ? 'disabled' : ''}>
-      每 12 小时自动同步并索引抖音收藏
-    </label>
-    <p class="hint">开启或更新计划后立即同步。仅在手动启动拾秒后执行，Skill 查询不会触发，启动时会补做已到期的任务。取消勾选并保存即可关闭。</p>
-    <p class="hint">仅限你有权处理且已获平台授权的来源。请在独立窗口登录抖音，到期后平台可能要求重新验证。</p>
-    <p class="planTimes" id="planTimes"></p>
+    <div ${sync ? '' : 'hidden'}>
+      <p class="setupHint">请确认已获得平台和内容授权。开启后在独立窗口登录本人抖音账号，登录有效时无需重复操作。</p>
+      <label class="mainSwitch">
+        <input id="autoEnabled" type="checkbox" ${enable ? 'checked' : ''} ${sync ? '' : 'disabled'}>
+        每 12 小时同步一次抖音收藏
+      </label>
+      <p class="hint">立即读取清单、章节和已有字幕，之后在拾秒运行时更新。登录失效或遇到验证时请重新操作。</p>
+      <p class="planTimes" id="planTimes"></p>
+    </div>
     ${sync ? '' : `<details><summary>定时同步需要浏览器组件</summary>${browserSetup}</details>`}
 
-    <div class="audioOption">
-      <label><input id="autoSpeech" type="checkbox" ${plan.speech && asr ? 'checked' : ''} ${asr ? '' : 'disabled'}>
-        ${sync ? '在本机听写已有音视频和独立音轨' : '听写本机已有音视频'}</label>
-      <p class="hint">同步清单不会下载整库原片，默认索引清单里的章节和字幕。听写需要本机模型，仅限允许保存的来源，转写可能有误。</p>
-      ${sync ? `<p class="hint">${mediaHint}</p>` : ''}
-      ${asr ? '' : `<details><summary>本机模型尚未配置</summary>${modelSetup}</details>`}
+    ${plan.enabled && (!sync || (plan.speech && !asr))
+      ? `<p class="setupHint">原计划需要${sync ? '听写' : '同步'}组件。要保留原设置，请关闭此窗口，补装后再试。</p>` : ''}
+    <div class="audioOption" ${sync ? '' : 'hidden'}>
+      <label><input id="autoSpeech" type="checkbox" ${(onboard || plan.speech) && asr && sync ? 'checked' : ''} ${asr && sync ? '' : 'disabled'}>
+        在本机听写缺少字幕的作品</label>
+      ${asr ? '' : `<details><summary>可先同步清单，如何补装听写？</summary>${modelSetup}</details>`}
+      <p class="hint" ${asr ? '' : 'hidden'}>优先用本机资料。允许保存的音轨逐条临时下载，处理后删除。听写可能有误。</p>
       <div id="onlineMedia" hidden>
-        <label><input id="autoCombined" type="checkbox" ${plan.combined ? 'checked' : ''}>
-          额外听写合流视频（音画合一）</label>
-        <p class="hint">${combinedHint}</p>
-        ${mediaBudget('budgetMB', '每轮自动索引流量上限', plan.budgetMB ?? 1000)}
+        <label><input id="autoRecover" type="checkbox" ${onboard || plan.recover ? 'checked' : ''}>
+          补查本次没读到的旧收藏</label>
+        <p class="hint">仅对曾有独立音轨的作品打开原页复核，受限则跳过。网页加载另计流量。</p>
+        <details id="mediaOptions" ${start ? '' : 'open'}>
+          <summary id="mediaSummary"></summary>
+          ${mediaBudget('budgetMB', '每轮媒体流量上限', plan.budgetMB ?? 1000)}
+          <label><input id="autoCombined" type="checkbox" ${!onboard && plan.combined ? 'checked' : ''}>
+            额外听写合流视频（音画合一）</label>
+          <p class="hint">${combinedHint}</p>
+          <p class="hint">${mediaHint}</p>
+        </details>
       </div>
     </div>
 
-    <section class="localIndex">
+    <section class="localIndex" ${start ? 'hidden' : ''}>
       <p class="hint">${localNote}只读已配置的资料目录和关联 MP4，无需浏览器。${asr
-        ? '这次会自动转写本机音视频，不受上方听写开关影响。短视频听写无结果时，支持识字的 Mac 会尝试在本机识别画面文字。'
+        ? '这次会单独转写本机音视频。短视频听写无结果时，支持识字的 Mac 会尝试在本机识别画面文字。'
         : '未配置语音模型，本次只读取已有字幕和文字。'}</p>
       <button id="localIndex">立即索引本机资料</button>
       <details><summary>${localSources ? '已配置本机资料目录，查看文件命名' : '如何设置本机资料目录'}</summary>
@@ -1328,33 +1484,53 @@ function autoSettings() {
     <p class="hint" id="planJob" role="status" hidden></p>
   </section>`;
 
-  pop('自动索引', planInfo, async () => {
+  pop(start ? '设置自动同步' : '自动索引', planInfo, async () => {
     if (!canConfigure) return;
     const enabled = $('#autoEnabled').checked;
+    if (onboard && !enabled) return;
     const speech = $('#autoSpeech').checked;
     const combined = speech && sync && $('#autoCombined').checked;
+    const recover = speech && sync && $('#autoRecover').checked;
+    if (!$('#budgetMB').checkValidity() || !$('#budgetMB').value) $('#mediaOptions').open = true;
     const budgetMB = readBudget('#budgetMB');
     if (enabled && !sync) throw new Error('请先安装浏览器组件，或取消勾选定时同步。');
-    await act('configure', {enabled, speech, combined, budgetMB});
+    await act('configure', {enabled, speech, combined, recover, budgetMB});
     await load();
     notify(enabled ? '已保存自动索引计划' : '已保存设置，定时同步已关闭');
-  }, '保存设置', '<button id="retryPlan" hidden>重试自动索引</button>');
+  }, '保存设置', '<button id="retryPlan" hidden>重试自动索引</button>' +
+    (onboard ? '<button id="skipAuto">暂不开启</button>' : ''));
+  if (onboard) $('#skipAuto').onclick = () => form.close();
 
-  let changed = false;
+  let changed = !!enable !== !!plan.enabled;
+  function updateBudget() {
+    const budget = $('#budgetMB');
+    const amount = budget.checkValidity() && budget.value ? `每轮媒体上限 ${budget.valueAsNumber} MB` : '请设置媒体上限';
+    const combined = $('#autoCombined').checked ? '可能下载整段视频' : '不下载整段视频';
+    $('#mediaSummary').textContent = `${amount} · ${combined}`;
+  }
   function adjust() {
     const enabled = $('#autoEnabled').checked;
     const speech = $('#autoSpeech').checked;
     $('#onlineMedia').hidden = !speech || !sync;
-    $('#autoCombined').disabled = !speech || !sync;
+    $('#autoRecover').disabled = $('#autoCombined').disabled = !speech || !sync;
     if ($('#autoCombined').disabled) {
+      $('#autoRecover').checked = false;
       $('#autoCombined').checked = false;
       $('#budgetMB').value = plan.budgetMB ?? 1000;
     }
-    $('#apply').textContent = !canConfigure ? '知道了' : enabled ? (plan.enabled ? '保存并立即索引' : '开启并立即索引')
-      : plan.enabled ? '关闭定时同步' : '保存设置';
+    if (onboard) {
+      $('#autoPlan .audioOption').hidden = !enabled;
+      $('#skipAuto').hidden = !enabled;
+    }
+    updateBudget();
+    const startLabel = plan.enabled && plan.speech && !asr ? '关闭听写并同步'
+      : plan.enabled ? '保存并立即同步' : '开启并登录抖音';
+    $('#apply').textContent = !canConfigure ? '知道了' : enabled ? startLabel
+      : onboard ? '暂不开启' : plan.enabled ? '关闭定时同步' : '保存设置';
   }
   $('#autoPlan').oninput = () => { changed = true; };
   $('#autoEnabled').onchange = $('#autoSpeech').onchange = adjust;
+  $('#autoCombined').onchange = $('#budgetMB').oninput = updateBudget;
   adjust();
   updateAutoActions();
   for (const [id, action] of [['localIndex', 'local_index'], ['retryPlan', 'retry_auto']]) {
@@ -1408,7 +1584,7 @@ function sync() {
   pop('只读同步抖音收藏', scope + `
     <p>请在独立窗口登录抖音并进入收藏页。登录状态仅存本机，抖音收藏保持原样。</p>
     ${audio}
-    <p class="hint">「抖音同步」显示上次成功读取的清单，历史作品仍在本机。读完清单后，即使转写尚未结束，也能回抖音定位。</p>
+    <p class="hint">如果有作品本次未读到，拾秒会保留旧记录。读完清单后即可回抖音定位。</p>
     <details><summary>如果浏览器无法启动</summary>
       ${browserSetup}
     </details>`, () => {
@@ -1418,7 +1594,8 @@ function sync() {
       return launch('sync_audio', [], {
         trackLimit: Number(limit), combined: $('#syncCombined').checked, budgetMB: readBudget('#syncBudgetMB')
       });
-    }, '开始同步');
+    }, '开始同步', !data.auto?.enabled ? '<button id="syncToAuto">设置自动同步</button>' : '');
+  if ($('#syncToAuto')) $('#syncToAuto').onclick = () => autoSettings(true);
   $('#syncAudio').onchange = () => {
     const enabled = $('#syncAudio').checked;
     $('#syncMedia').hidden = !enabled;
@@ -1443,7 +1620,10 @@ function help() {
     <b>按意思查</b>
     <p>只记得大意时，选「按意思查」，用一句话描述主题。还记得作者可以填昵称，缩小查找范围。拾秒在本机按相关程度排列候选。字幕可定位到原句，章节定位到章首，画面文字定位到相应画面附近。标题和正文没有对应时间。想核对原话，可在详情里查时间字幕。</p>
     <b>自动索引</b>
-    <p>开启后，拾秒会立即同步并索引，以后每 12 小时执行一次。只在拾秒运行时执行，到期后重新启动会补跑。登录过期时请在独立窗口重新验证。只想读取本机资料，可直接点「立即索引本机资料」。</p>
+    <p>开启后，拾秒会立即同步并索引，以后每 12 小时执行一次。只在拾秒运行时执行，到期后重新启动会补跑。登录过期时请在独立窗口重新验证。取消勾选并保存可关闭定时同步。只想读取本机资料，可直接点「立即索引本机资料」。</p>
+    <p>启用听写后，还能勾选「补查」。只对曾允许处理且本次清单没有返回的独立音轨逐条复核。打开原作品页会产生额外流量，作品受限或撤回时跳过。</p>
+    <b>核对同步清单</b>
+    <p>「本次未读到」列出本轮缺少的旧记录，含已归档作品。默认全部保留，无需操作。核对账号和收藏范围后，可采用本次清单，让「抖音同步」只显示本轮读到的作品。页面显示「撤销采用」时可以恢复。操作只改变本机视图，全部历史记录、字幕和书签都会保留。</p>
     <b>回抖音看原作</b>
     <p>命中时间字幕、章节、画面文字或书签时，点「回抖音」可在独立浏览器中尝试定位，无需本机 MP4。自动定位需要 Playwright 和 Chromium。遇到登录验证或定位失败，可打开抖音原作，手动拖到标出的时间。</p>
     <b>离线播放</b>
@@ -1477,8 +1657,12 @@ $('#folders').onclick = event => {
 $('#new').onclick = () => folderAction();
 $('#add').onclick = $('#paste').onclick = pasteLinks;
 $('#import').onclick = importFile;
-$('#auto').onclick = autoSettings;
-$('#sync').onclick = sync;
+$('#auto').onclick = $('#startOptions').onclick = () => autoSettings();
+$('#startAuto').onclick = () => autoSettings(true);
+$('#sync').onclick = $('#startOnce').onclick = sync;
+$('#showMissing').onclick = () => navigate(page === 'missing' ? 'live' : 'missing');
+$('#acceptSync').onclick = () => changeSync('accept_sync');
+$('#restoreSync').onclick = () => changeSync('restore_sync');
 $('#demo').onclick = tryDemo;
 $('#export').onclick = exportBackup;
 $('#help').onclick = help;
@@ -1581,6 +1765,7 @@ $('#results').onclick = event => {
 load().then(() => {
   window.addEventListener('hashchange', openClipLink);
   openClipLink();
+  offerSetup();
 }).catch(error => {
   $('#loading').textContent = errorMessage(error);
   for (const id of ['add', 'auto', 'sync', 'new', 'export', 'help']) $('#' + id).disabled = true;

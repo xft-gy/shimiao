@@ -145,8 +145,8 @@ class SkillAPI(unittest.TestCase):
                     patch.object(
                         server.search_engine,
                         "search",
-                        side_effect=lambda d, r, q, ids: matches(q, ids),
-                    ),
+                        side_effect=lambda d, r, q, ids, *, timed_only: matches(q, ids),
+                    ) as lookup,
                 ):
                     args = type(
                         "Options",
@@ -162,6 +162,12 @@ class SkillAPI(unittest.TestCase):
                     )()
                     hit = client.query(port, args)["hits"][0]
                     self.assertEqual(hit["local_url"], root + f"#clip/{A}/s/4/8")
+                    self.assertFalse(lookup.call_args.kwargs["timed_only"])
+                    args.kind = "timed"
+                    self.assertEqual(
+                        client.query(port, args)["hits"][0]["source"], "字幕"
+                    )
+                    self.assertTrue(lookup.call_args.kwargs["timed_only"])
                     args.context = root + f"#clip/{A}/s/5/6"
                     ctx = client.query(port, args)["hits"][0]
                     self.assertEqual(
