@@ -4,7 +4,7 @@
 
 拾秒是一个用 AI 辅助开发的本机收藏夹。同步抖音收藏后，记得原话可以查关键词，只记得大概可以「按意思查」。点「回抖音」在原视频里定位。给片段起个自己记得住的名字，下次直接点书签。**原视频定位无需本机 MP4。** 也可以在 [Codex 或 DeepSeek Harness 里查自己的收藏](#agent)。
 
-[下载 Mac 版](https://github.com/xft-gy/shimiao/releases/download/v0.7.0/shimiao-macOS-v0.7.0.zip) · [下载 Windows 版](https://github.com/xft-gy/shimiao/releases/download/v0.7.0/shimiao-Windows-v0.7.0.zip) · [免安装试用](https://github.com/xft-gy/shimiao/releases/download/v0.7.0/shimiao-demo.html) · [所有版本](https://github.com/xft-gy/shimiao/releases)
+[下载 Mac 版](https://github.com/xft-gy/shimiao/releases/download/v0.7.1/shimiao-macOS-v0.7.1.zip) · [下载 Windows 版](https://github.com/xft-gy/shimiao/releases/download/v0.7.1/shimiao-Windows-v0.7.1.zip) · [免安装试用](https://github.com/xft-gy/shimiao/releases/download/v0.7.1/shimiao-demo.html) · [所有版本](https://github.com/xft-gy/shimiao/releases)
 
 ## 第一次用拾秒
 

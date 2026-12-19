@@ -240,7 +240,17 @@ class Index:
         ):
             if passage.id not in allowed or (timed_only and passage.start is None):
                 continue
-            if variant and variant[2] in text:
+            if (
+                variant
+                and variant[2] in text
+                and (
+                    not variant[2].isascii()
+                    or re.search(
+                        r"(?<![a-z])" + re.escape(variant[2]) + r"s?(?![a-z])",
+                        relevance.normalized(passage.text),
+                    )
+                )
+            ):
                 similarity = max(similarity, other[i] - 0.035)
                 text = text.replace(variant[2], variant[1])
             if expanded is not None:
@@ -248,7 +258,10 @@ class Index:
             if similarity < 0.32 and key not in text:
                 continue
             phrase = overlap(key, pairs, text)
-            score = float(similarity) + (0.32 if phrase == 1 else 0.105 * phrase)
+            # Action rewrites already supply extra context. For other questions
+            # retain more evidence from multi-word matches in the original order.
+            weight = 0.105 if expanded is not None else 0.2
+            score = float(similarity) + (0.32 if phrase == 1 else weight * phrase)
             if score < 0.45:
                 continue
             score += self.evidence.boost(info, i, passage)

@@ -101,6 +101,34 @@ def terms(text):
                 yield token[i : i + 2]
 
 
+# A product or acronym is often the most useful clue in a Chinese query.
+# Normalise separators but match a whole name, never a substring of another
+# Latin word. Both "VS Code" and "VSCode" can appear in transcribed speech.
+_NAME = re.compile(r"[a-z][a-z0-9]*(?:[ ._\-]+[a-z0-9]+)*")
+_GENERIC = {
+    "ai",
+    "agent",
+    "agents",
+    "llm",
+    "a",
+    "and",
+    "how",
+    "to",
+    "of",
+    "aigc",
+    "the",
+    "or",
+    "vs",
+}
+
+
+def names(text):
+    for match in _NAME.finditer(text):
+        name = re.sub(r"[^a-z0-9]", "", match[0])
+        if 2 <= len(name) <= 40 and name not in _GENERIC:
+            yield name
+
+
 class Evidence:
     """Weigh a phrase by how many works mention it, not by subtitle count.
 
@@ -112,6 +140,7 @@ class Evidence:
         self.topics = defaultdict(set)
         self.labels = defaultdict(set)
         self.features = []
+        self.names = defaultdict(lambda: array("I"))
         self.postings = defaultdict(lambda: array("I"))
         freq = Counter()
         last = {}
@@ -121,6 +150,8 @@ class Evidence:
             text = normalized(p.text)
             topics = concepts(text)
             self.features.append(topics)
+            for name in set(names(text)):
+                self.names[name].append(i)
             by_work[p.id].append(i)
             if p.label == "标题":
                 self.topics[p.id].update(terms(text))
@@ -148,10 +179,15 @@ class Evidence:
             k: sum(self.weight[t] for t in keywords & title) / total
             for k, title in self.topics.items()
         }
-        return lexical, context, concepts(query)
+        mentioned = [n for n in set(names(query)) if n in self.names]
+        anchors = defaultdict(float)
+        for n in mentioned:
+            for i in self.names[n]:
+                anchors[i] += 0.085 / len(mentioned)
+        return lexical, context, concepts(query), anchors
 
     def boost(self, info, i, p):
-        lexical, context, subjects = info
+        lexical, context, subjects, anchors = info
         score = lexical.get(i, 0)
         topics = self.features[i]
         shared = subjects & topics
@@ -170,4 +206,4 @@ class Evidence:
                 bonus -= 0.045
         elif shared and -1 not in shared:
             bonus += 0.04
-        return bonus
+        return bonus + anchors.get(i, 0)

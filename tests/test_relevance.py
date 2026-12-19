@@ -66,6 +66,31 @@ class LocalRanking(unittest.TestCase):
         self.assertEqual((hits[0]["start"], hits[0]["end"]), (25.8, 36))
         self.assertEqual(idx.find(q, {"a"}, self.v)[0]["id"], "a")
 
+    def test_spaced_product_name_in_transcript_is_an_anchor(self):
+        records = [
+            semantic.Passage("a", "字幕", "编辑器中调试工具", 2, 4),
+            semantic.Passage("b", "字幕", "在 VSCode 中设置断点", 8, 10),
+        ]
+        idx = semantic.Index(records, self.np.array([[0.76, 0], [0.71, 0]]))
+        for q in ("VS Code 怎么打开调试", "VSCode 怎么打开调试"):
+            self.assertEqual(idx.find(q, {"a", "b"}, self.v)[0]["id"], "b")
+        self.assertEqual(set(relevance.names("photography")), {"photography"})
+        self.assertEqual(set(relevance.names("ai和agent")), set())
+
+    def test_english_alias_does_not_match_inside_another_word(self):
+        records = [semantic.Passage("a", "字幕", "painting", 0, 4)]
+        idx = semantic.Index(records, self.np.array([[0.25, 0.96]]))
+        self.assertEqual(
+            idx.find(
+                "人工智能",
+                {"a"},
+                self.v,
+                semantic.alternative("人工智能"),
+                self.np.array([0, 1]),
+            ),
+            [],
+        )
+
     def test_timed_only_is_applied_before_deduplication(self):
         records = [
             semantic.Passage("a", "标题", "吉他换弦"),
