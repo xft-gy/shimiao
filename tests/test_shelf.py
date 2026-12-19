@@ -147,6 +147,24 @@ class ShelfTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             catalog.parse_sub(b"not timed")
 
+    def test_seek_checks_groups_against_actual_subtitles(self):
+        times = [
+            dict(text="第一步", start=1, end=2),
+            dict(text="第二步", start=2, end=3),
+            dict(text="另一段", start=26, end=27),
+        ]
+        self.add(json.dumps([dict(id=KEY, times=times)]))
+        with self.assertRaises(ValueError):
+            server.open_original(KEY, 1, 27)
+        with self.assertRaises(ValueError):
+            server.open_original(KEY, 1, 2.5)
+        with (
+            patch.object(server, "player_status", {"busy": False, "rev": 0}),
+            patch.object(server.threading, "Thread") as thread,
+        ):
+            server.open_original(KEY, 1, 3)
+            thread.return_value.start.assert_called_once()
+
     def test_local_http(self):
         with server.ThreadingHTTPServer(("127.0.0.1", 0), server.Handler) as http:
             thread = threading.Thread(target=http.serve_forever, daemon=True)
@@ -174,6 +192,29 @@ class ShelfTests(unittest.TestCase):
                     ],
                     403,
                 )
+                body = json.dumps(dict(q="出门散步", ids=[KEY]))
+                self.assertEqual(
+                    call("POST", "/api/semantic", body, {"X-Shimiao": ""})[0], 403
+                )
+                for invalid in (
+                    dict(q="", ids=[]),
+                    dict(q="x" * 121, ids=[]),
+                    dict(q="hello", ids=["unknown"]),
+                ):
+                    self.assertEqual(
+                        call("POST", "/api/semantic", json.dumps(invalid))[0], 400
+                    )
+                with patch.object(
+                    server.search_engine,
+                    "search",
+                    return_value={"state": "off", "hits": []},
+                ) as search:
+                    status, payload = call("POST", "/api/semantic", body)
+                    self.assertEqual(status, 200)
+                    self.assertEqual(json.loads(payload)["state"], "off")
+                    search.assert_called_once_with(
+                        server.DATA, server.view["items"], "出门散步", [KEY]
+                    )
                 clip = (server.HERE / "demo/clip.mp4").read_bytes()
                 srt = (server.HERE / "demo/captions.srt").read_bytes()
                 for kind, file in [("movie", clip), ("sub", srt)]:

@@ -46,15 +46,17 @@ const views = {
   demo: ['演示收藏', d => d.demo],
   archive: ['归档', d => d.meta.archive]
 };
-const fields = {all: '全部', title: '标题', text: '视频内容', note: '备注与书签', author: '作者'};
+const fields = {all: '全部', semantic: '按意思查', title: '标题', text: '视频内容', note: '备注与书签', author: '作者'};
 const types = {video: '视频', image: '图文', article: '文章'};
 const dlog = $('#drawer'), form = $('#form'), q = $('#q'), filter = $('#filter');
+const authorFilter = $('#authorFilter'), defaultHint = q.placeholder;
 const pageSize = 24;
 let data, docs = [], files = {}, state, page = 'all', folder = '', scope = 'all', size = pageSize;
 let batch = false, hits = [], active, clip, stopAt = null;
 let waiting, toastTimer, lastJob = -1, polling = false;
 let currentJob = {}, dismissed, pollAgain = false;
 let reading = false, playerBusy = false, playerTimer;
+let semantic, composing = false;
 const chosen = new Set();
 
 function notify(message) {
@@ -86,8 +88,8 @@ window.addEventListener('unhandledrejection', event => {
   showError(event.reason);
 });
 
-async function api(path, body) {
-  const options = {headers: {'X-Shimiao': '1'}, cache: 'no-store'};
+async function api(path, body, signal) {
+  const options = {headers: {'X-Shimiao': '1'}, cache: 'no-store', signal};
   if (body) {
     options.method = 'POST';
     if (body instanceof File) options.body = body;
@@ -193,6 +195,8 @@ $('#dismiss').onclick = () => {
 };
 $('#retryAuto').onclick = () => launch('retry_auto');
 document.addEventListener('visibilitychange', () => {
+  if (document.hidden && semantic && ['loading', 'building'].includes(semantic.state)) stopSemantic();
+  if (!document.hidden && scope === 'semantic' && !semantic) draw();
   if (!document.hidden && data) poll();
 });
 
@@ -469,6 +473,7 @@ function navigate(view, which = '') {
   page = view;
   folder = which;
   q.value = '';
+  authorFilter.value = '';
   scope = 'all';
   filter.value = '';
   size = pageSize;
@@ -547,6 +552,88 @@ function updateCoverage() {
   $('#covLocal').textContent = `其中 ${coverage.localReady} 条有本机资料待处理，尚无时间字幕。可在「自动索引」中立即处理。`;
 }
 
+function stopSemantic() {
+  if (!semantic) return;
+  clearTimeout(semantic.timer);
+  semantic.controller.abort();
+  semantic = null;
+}
+
+// 只保留当前查询。分页、勾选或保存书签时复用结果，更新清单或更换范围时重新查找。
+function startSemantic(term, entries) {
+  const request = {term, entries, controller: new AbortController(), state: 'loading'};
+  semantic = request;
+  const payload = {q: term, ids: entries.map(d => d.id)};
+  const allowed = new Set(payload.ids);
+  async function search() {
+    if (semantic !== request) return;
+    try {
+      const result = await api('/api/semantic', payload, request.controller.signal);
+      if (semantic !== request) return;
+      request.state = result.state;
+      if (result.state === 'building') {
+        request.done = result.done;
+        request.total = result.total;
+        request.timer = setTimeout(search, 1000);
+      } else if (result.state === 'ready') {
+        request.rows = result.hits.filter(hit => allowed.has(hit.id)).map(hit => {
+          const d = files[hit.id];
+          // 只允许用这条作品已有的时间定位，标题与普通文稿没有对应时间。
+          const cues = hit.label === '字幕' ? d.times : hit.label === '章节' ? d.chapters : [];
+          const single = cues.some(c => c.start === hit.start && c.end === hit.end);
+          const context = !single && hit.label === '字幕' && hit.end > hit.start &&
+            cues.some(c => c.start === hit.start) && cues.some(c => c.end === hit.end);
+          if (!single && !context) return {d, hit: {...hit, start: null, end: null}};
+          return {d, hit: {...hit, context}};
+        });
+      }
+    } catch {
+      if (semantic !== request) return;
+      request.state = 'error';
+    }
+    draw();
+  }
+  request.timer = setTimeout(search, 300);
+}
+
+function semanticResults(group, term) {
+  const normalize = s => (s || '').normalize('NFKC').trim().toLowerCase().replace(/^@/, '');
+  const author = normalize(authorFilter.value);
+  const entries = group.filter(d => filterOK(d) && (!author || normalize(d.author).includes(author)));
+  const count = `范围 ${entries.length} 条`;
+  function message(title, text = '', actions = '') {
+    return {count, empty: `<div class="empty" role="status"><b>${title}</b>${text}
+      ${actions ? `<div class="row">${actions}</div>` : ''}</div>`};
+  }
+  const keywords = '<button id="toKeywords">改用关键词</button>';
+  const retry = '<button id="retrySearch" class="prime">重试</button>' + keywords;
+  if (semantic && (semantic.term !== term || entries.length !== semantic.entries.length ||
+      entries.some((d, i) => d !== semantic.entries[i]))) stopSemantic();
+  if (!entries.length) {
+    return message('当前范围没有作品', author ? '试试只填作者昵称的一部分，或清空作者筛选。' : '',
+      '<button id="reset">清空筛选</button>');
+  }
+  if (!term) return message('还记得大概讲了什么？', '例如「剪片时怎么一次纠正所有错字」');
+  if ([...term].length > 120) return message('请把描述缩短到 120 个字以内', '', keywords);
+  if (!semantic && !composing && !document.hidden) startSemantic(term, entries);
+  if (!semantic || semantic.state === 'loading') return message('正在本机查找…');
+  if (semantic.state === 'building') {
+    const {done, total} = semantic;
+    return message('正在本机建立索引' + (total ? `　${done} / ${total}` : '…'),
+      '完成后会自动显示结果。你也可以先用关键词查找。', keywords);
+  }
+  if (semantic.state === 'off') {
+    return message('还没安装「按意思查」',
+      '在拾秒目录运行 <code>setup-search.command</code>（Mac）或 <code>setup-search.bat</code>（Windows）。<br>关键词查找仍可使用。', retry);
+  }
+  if (semantic.state !== 'ready') {
+    return message('本机暂时无法按意思查找', '请检查本机搜索组件后重试。关键词查找仍可使用。', retry);
+  }
+  hits = semantic.rows;
+  return hits.length ? {count: `可能相关 ${hits.length} 条`} :
+    message('没有找到相关内容', '试试换个说法，或放宽筛选范围。', keywords);
+}
+
 function draw() {
   if (!data) return;
   side();
@@ -559,6 +646,7 @@ function draw() {
   $('#start').hidden = !empty;
   $('#library').hidden = empty;
   $('#add').hidden = empty;
+  if (empty || scope !== 'semantic') stopSemantic();
   $('#export').disabled = !docs.some(d => !d.demo) && !state.folders.length;
   if (empty) {
     $('#notice').textContent = '数据保存在本机。离线导入无需登录或安装额外组件。';
@@ -579,12 +667,19 @@ function draw() {
     group.filter(d => !d.times.length && d.chapters.length).length + ' 条有章节但无逐句字幕',
     hint
   ].join('　·　');
-  $('#fields').innerHTML = Object.entries(fields).map(([key, name]) =>
-    `<button data-field="${key}" aria-pressed="${scope === key}" class="${scope === key ? 'on' : ''}">${name}</button>`
-  ).join('');
+  for (const button of $('#fields').children) {
+    const on = scope === button.dataset.field;
+    button.classList.toggle('on', on);
+    button.setAttribute('aria-pressed', String(on));
+  }
+  const byMeaning = scope === 'semantic';
+  $('#semanticOptions').hidden = !byMeaning;
+  q.placeholder = byMeaning ? '描述大意，不必记住原话' : defaultHint;
+  q.maxLength = byMeaning ? 120 : 150;
 
   const term = q.value.trim();
   hits = [];
+  if (byMeaning) return renderResults(semanticResults(group, term));
   for (const d of group) {
     if (!filterOK(d)) continue;
     const hit = findClip(d, term, scope);
@@ -596,7 +691,11 @@ function draw() {
     hits.push({d, hit});
   }
   if (term) hits.sort((a, b) => b.hit.score - a.hit.score);
-  $('#nfound').textContent = (term ? '找到 ' : '共 ') + hits.length + ' 条';
+  renderResults({count: (term ? '找到 ' : '共 ') + hits.length + ' 条', empty: noResults(term)});
+}
+
+function renderResults({count, empty}) {
+  $('#nfound').textContent = count;
   $('#actions').hidden = !batch;
   $('#batch').textContent = batch ? '退出批量' : '批量整理';
   if (batch) $('#actions').innerHTML = `
@@ -605,7 +704,7 @@ function draw() {
     <button data-b="folder">移到文件夹</button><button data-b="pin">稍后看</button>
     <button data-b="seen">已看完</button><button data-b="archive">${page === 'archive' ? '恢复' : '归档'}</button>
     <button data-b="asr">生成时间字幕</button>`;
-  $('#results').innerHTML = hits.slice(0, size).map(card).join('') || noResults(term);
+  $('#results').innerHTML = hits.slice(0, size).map(card).join('') || empty;
   const remaining = hits.length - size;
   $('#more').innerHTML = remaining > 0 ? `<button>再显示 ${Math.min(pageSize, remaining)} 条</button>` : '';
 }
@@ -632,19 +731,41 @@ function noResults(term) {
 
 function highlight(source) {
   const plain = String(source ?? ''), term = q.value.trim();
-  if (!term) return esc(plain);
+  if (!term || scope === 'semantic') return esc(plain);
   const words = term.split(/\s+/).map(w => w.replace(/[.*+?^{}$()|[\]\\]/g, '\\$&'));
   return plain.split(new RegExp('(' + words.join('|') + ')', 'gi')).map((p, i) =>
     i % 2 ? '<mark>' + esc(p) + '</mark>' : esc(p)).join('');
 }
 
-const hitLabel = hit => hit.label === '章节' ? '章节（非逐字）' : hit.label;
+function hitLabel(hit) {
+  if (hit.context) return '连续字幕';
+  const label = hit.label === '章节' ? '章节（非逐字）' : hit.label;
+  return scope === 'semantic' && hit.start == null ? label + ' · 无对应时间' : label;
+}
 const subtitleSource = d => ({
   library: '已有字幕', local: '本机转写', combined: '合流听写',
   audio: '独立音轨听写', captions: '页面字幕'
 })[d.indexSource] || '时间字幕';
 
-function card({d, hit}) {
+function adjacentChapters(d, hit) {
+  if (batch || scope !== 'semantic' || hit.label !== '章节' || hit.start == null || d.chapters.length < 2) return '';
+  const index = d.chapters.findIndex(cue => cue.start === hit.start && cue.end === hit.end);
+  if (index < 0) return '';
+  const rows = [[1, '下一章'], [2, '再下一章'], [-1, '上一章']].map(([offset, label]) => {
+    const i = index + offset, cue = d.chapters[i];
+    if (!cue) return '';
+    const seek = seekButton(d, cue);
+    return `<div class="neighbor">
+      <button data-neighbor="${i}" title="查看章节详情">
+        <span>${label}</span><span>${esc(cue.text)}</span>${seek ? '' : `<b>${at(cue.start)} ›</b>`}
+      </button>${seek}
+    </div>`;
+  }).join('');
+  return `<details class="adjacent" ${matchMedia('(max-width: 665px)').matches ? '' : 'open'}>
+    <summary>相邻章节</summary>${rows}</details>`;
+}
+
+function card({d, hit}, index) {
   const m = d.meta;
   const pill = (s, c = '') => `<span class="pill ${c}">${esc(s)}</span>`;
   const title = d.title.split(/\s+#/)[0].trim() || d.title;
@@ -655,9 +776,12 @@ function card({d, hit}) {
   const selected = chosen.has(d.id);
   const local = hit.start != null && d.local
     ? `<button class="play">▶ ${d.demo ? '' : '本机 '}${at(hit.start)}</button>` : '';
-  const timing = local + seekButton(d, hit);
+  const save = scope === 'semantic' && hit.start != null && d.kind === 'video'
+    ? '<button data-save-hit>夹个书签</button>' : '';
+  const timing = local + seekButton(d, hit) + save;
+  const neighbors = adjacentChapters(d, hit);
   return `<div ${batch ? 'role="checkbox" tabindex="0" aria-checked="' + selected + '"' : ''}
-      class="item ${selected ? 'selected' : ''}" data-key="${esc(d.id)}">
+      class="item ${selected ? 'selected' : ''}${neighbors ? ' withChapters' : ''}" data-key="${esc(d.id)}" data-row="${index}">
     ${batch ? '<span aria-hidden="true" class="check">' + (selected ? '✓' : '') + '</span>' : ''}
     <div class="tile ${d.demo ? 'demoTile' : 'hue' + Number(d.id.slice(-3)) % 5}">${tile}
       ${d.local && data.features.thumb ? `<img alt="" loading="lazy" src="/thumb/${esc(d.id)}">` : ''}
@@ -680,6 +804,7 @@ function card({d, hit}) {
       ${note}
     </div>
     ${batch ? '' : timing ? `<div class="timing">${timing}</div>` : '<span class="arrow">›</span>'}
+    ${neighbors}
     </div>`;
 }
 
@@ -728,21 +853,21 @@ function jump(start, end) {
   else v.addEventListener('loadedmetadata', go, {once: true});
 }
 
-function markForm(m = null, cue = null) {
-  const v = $('#movie');
+function markForm(m = null, cue = null, target = active) {
+  const v = target === active ? $('#movie') : null;
   if (v && !m && clip.start == null && v.readyState < 1) return notify('正在读取视频，请稍候');
   const pos = v?.currentTime || 0;
-  const useClip = clip.start != null && (!v || (pos >= clip.start - .5 && pos <= clip.end + .65));
-  const range = m || cue || (useClip ? clip : null) || (!v && (active.times[0] || active.chapters[0]));
-  let duration = v?.duration || active.duration || 0;
+  const useClip = target === active && clip.start != null && (!v || (pos >= clip.start - .5 && pos <= clip.end + .65));
+  const range = m || cue || (useClip ? clip : null) || (!v && (target.times[0] || target.chapters[0]));
+  let duration = v?.duration || target.duration || 0;
   if (!duration) {
-    for (const entries of [active.times, active.chapters, active.meta.marks || []]) {
+    for (const entries of [target.times, target.chapters, target.meta.marks || []]) {
       for (const entry of entries) duration = Math.max(duration, entry.end);
     }
   }
   const start = range?.start ?? Math.max(0, Math.min(pos, duration - .1));
   const end = Math.min(range?.end ?? start + 15, duration);
-  const name = m?.name || cue?.text || q.value.trim() || range?.text || '';
+  const name = m?.name || cue?.text || (scope === 'semantic' && range?.text) || q.value.trim() || range?.text || '';
   v?.pause();
   pop(m ? '编辑书签' : '夹个书签', `
     <label>下次会拿什么词查它？
@@ -752,17 +877,18 @@ function markForm(m = null, cue = null) {
       <label>从<input id="begin" value="${clock(start)}"></label>
       <label>到<input id="end" value="${clock(end)}"></label>
     </div>
+    ${range?.context ? '<p class="hint">默认保存这一组连续字幕。可微调起止时间。</p>' : ''}
     <div class="hint">填写分秒或总秒数，可带小数。最晚到 ${clock(duration)}。书签仅保存在本机。</div>`, async () => {
     const a = seconds($('#begin').value), b = seconds($('#end').value);
     if (!Number.isFinite(a) || !Number.isFinite(b) || a < 0 || b <= a || b > duration + .1) {
       throw new Error('请检查片段的起止时间');
     }
-    await act('mark', {ids: [active.id], start: a, end: b, name: $('#markname').value, mark: m?.id});
-    refreshMarks(m?.id);
+    await act('mark', {ids: [target.id], start: a, end: b, name: $('#markname').value, mark: m?.id});
+    if (target === active) refreshMarks(m?.id);
     notify('书签已保存');
   }, '保存书签', m ? '<button id="delmark" class="alert">删除书签</button>' : '');
   if (m) $('#delmark').onclick = () => pop('删除这枚书签？', '视频和其他笔记都会保留。', async () => {
-    await act('unmark', {ids: [active.id], mark: m.id});
+    await act('unmark', {ids: [target.id], mark: m.id});
     refreshMarks(m.id);
   }, '删除');
 }
@@ -846,6 +972,8 @@ function detail(d, h) {
   stopAt = null;
   const m = d.meta;
   const canMark = d.kind === 'video' && (d.local || d.times.length || d.chapters.length);
+  const untimed = scope === 'semantic' && h.start == null;
+  const canMarkHere = canMark && (!untimed || d.local);
   const labels = {pin: ['稍后看', '移出稍后看'], seen: ['标为已看完', '标为未看'], archive: ['归档', '移出归档']};
   const url = !d.demo && d.url && workUrl(d.url);
   const source = d.demo ? '虚构演示' : [d.live && '抖音同步', d.imported && '本地导入'].filter(Boolean).join('、') || '历史同步';
@@ -860,9 +988,11 @@ function detail(d, h) {
     ${d.local ? `<video id="movie" controls preload="metadata" playsinline src="/video/${esc(d.id)}"></video>` : ''}
     ${h.excerpt ? `<div class="box" data-match="${esc(h.mark)}">
       ${h.start != null ? `<div class="row matchTime"><b>${at(h.start)} – ${at(h.end)}　${esc(hitLabel(h))}</b>${seekButton(d, h)}</div>` : ''}
+      ${untimed ? `<b>${esc(hitLabel(h))}</b><br>` : ''}
+      ${h.context ? '<div class="hint">这里合并了几句相邻的字幕，夹书签时可以调整起止时间。</div>' : ''}
       ${highlight(h.excerpt)}</div>` : ''}
     <div class="row options">
-      ${canMark ? '<button class="prime" id="mark">＋ 夹个书签</button>' : ''}
+      ${canMarkHere ? '<button class="prime" id="mark">＋ 夹个书签</button>' : ''}
       ${Object.keys(labels).map(k => `<button id="${k}">${labels[k][+!!m[k]]}</button>`).join('')}
     </div>
     ${canMark || m.marks?.length ? '<h3>片段书签</h3><div class="marks" id="marks"></div>' : ''}
@@ -911,7 +1041,7 @@ function detail(d, h) {
   };
   for (const node of ['#assign', '#tags', '#note']) $(node).oninput = () => $('#tip').textContent = '未保存';
   refreshMarks();
-  if (canMark) $('#mark').onclick = () => markForm();
+  if (canMarkHere) $('#mark').onclick = () => markForm();
   if (d.local) {
     const v = $('#movie');
     v.ontimeupdate = () => {
@@ -1131,6 +1261,8 @@ function help() {
     <p>粘贴完整的抖音作品链接，或导入 UTF-8 编码的 CSV、JSON 清单。两种方式都能离线使用。链接只保存你提供的信息，标题和作者可以手动填。</p>
     <b>查视频内容</b>
     <p>可以搜索正文、字幕和章节。章节只标主题，普通正文没有时间。同步时会自动索引清单提供的章节和字幕，也可勾选本机听写，处理有权保存的可用独立音轨。部分作品只有清单信息。</p>
+    <b>按意思查</b>
+    <p>只记得大意时，选「按意思查」，用一句话描述主题。还记得作者可以填昵称，缩小查找范围。拾秒在本机按相关程度排列候选，时间取自字幕或章节。章节只能定位到章首，标题和正文没有对应时间。想核对原话，可在详情里查时间字幕。</p>
     <b>自动索引</b>
     <p>开启后，拾秒会立即同步并索引，以后每 12 小时执行一次。只在拾秒运行时执行，到期后重新启动会补跑。登录过期时请在独立窗口重新验证。只想读取本机资料，可直接点「立即索引本机资料」。</p>
     <b>回抖音看原作</b>
@@ -1182,11 +1314,18 @@ $('#more').onclick = () => {
   size += pageSize;
   draw();
 };
-$('#fields').onclick = event => {
-  if (!event.target.dataset.field) return;
-  scope = event.target.dataset.field;
+$('#fields').innerHTML = Object.entries(fields).map(([key, name]) =>
+  `<button data-field="${key}">${name}</button>`
+).join('');
+function chooseField(key) {
+  scope = key;
+  if (scope !== 'semantic') authorFilter.value = '';
   size = pageSize;
   draw();
+  q.focus();
+}
+$('#fields').onclick = event => {
+  if (event.target.dataset.field) chooseField(event.target.dataset.field);
 };
 $('#batch').onclick = () => {
   batch = !batch;
@@ -1199,15 +1338,24 @@ filter.onchange = () => {
 };
 
 let debounce;
-q.oninput = () => {
+function queryChanged() {
   size = pageSize;
   clearTimeout(debounce);
-  debounce = setTimeout(draw, 125);
-};
+  if (scope === 'semantic') draw();
+  else debounce = setTimeout(draw, 125);
+}
+for (const input of [q, authorFilter]) {
+  input.oninput = queryChanged;
+  input.addEventListener('compositionstart', () => { composing = true; });
+  input.addEventListener('compositionend', () => {
+    composing = false;
+    queryChanged();
+  });
+}
 document.onkeydown = event => {
   if (dlog.open || form.open) return;
   if (event.key === 'Escape') closeMenu();
-  if (event.key === '/' && document.activeElement !== q && !$('#library').hidden) {
+  if (event.key === '/' && ![q, authorFilter].includes(document.activeElement) && !$('#library').hidden) {
     event.preventDefault();
     q.focus();
   }
@@ -1223,9 +1371,10 @@ $('#results').onkeydown = event => {
 };
 $('#results').onclick = event => {
   if (event.target.closest('[data-seek]')) return;
-  if (event.target.id === 'toText') {
-    scope = 'text';
-    size = pageSize;
+  if (event.target.id === 'toText') return chooseField('text');
+  if (event.target.id === 'toKeywords') return chooseField('all');
+  if (event.target.id === 'retrySearch') {
+    stopSemantic();
     return draw();
   }
   if (event.target.id === 'reset') return navigate(page, folder);
@@ -1239,7 +1388,14 @@ $('#results').onclick = event => {
     if (event.detail === 0) $('[data-key="' + key + '"]')?.focus();
     return;
   }
-  const row = hits.find(x => x.d.id === key);
+  const row = hits[el.dataset.row];
+  if (event.target.closest('[data-save-hit]')) return markForm(null, row.hit, row.d);
+  if (event.target.closest('.adjacent')) {
+    const button = event.target.closest('[data-neighbor]');
+    if (!button) return;
+    const cue = row.d.chapters[button.dataset.neighbor];
+    return detail(row.d, {...cue, label: '章节', excerpt: cue.text});
+  }
   detail(row.d, row.hit);
 };
 

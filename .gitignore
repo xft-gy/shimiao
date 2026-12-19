@@ -21,3 +21,7 @@ private/
 *.mp4
 !demo/clip.mp4
 shimiao-demo.html
+models/
+*.onnx
+shelf.json
+.shimiao.lock

@@ -25,6 +25,7 @@ import catalog
 import douyin
 import timing
 import indexing
+import semantic
 from catalog import DEMO_ID, check, parse_sub, text
 
 HERE = Path(__file__).resolve().parent
@@ -56,6 +57,7 @@ thumbslots = threading.Semaphore(2)
 shelf = {}
 allrows = {}
 view = {}
+search_engine = semantic.Engine()
 
 
 @contextmanager
@@ -208,7 +210,7 @@ def report(**fields):
 
 
 def open_original(key, a, b):
-    """Only accept an existing pair of times. The client cannot supply a destination."""
+    """Only accept existing times or a verified group of subtitle cues. The client cannot supply a destination."""
     row = allrows[key]
     check(not job.get("reading"), "请等收藏清单读取完成。")
     check(not player_status["busy"], "正在打开原视频。")
@@ -225,6 +227,9 @@ def open_original(key, a, b):
             cue["start"] == a and cue["end"] == b
             for group in (row["times"], row["chapters"], marks)
             for cue in group
+        )
+        or any(
+            start == a and end == b for start, end, _ in semantic.windows(row["times"])
         ),
         "请点击已有的章节、字幕或书签。",
     )
@@ -828,7 +833,21 @@ class Handler(BaseHTTPRequestHandler):
         try:
             n = int(self.headers.get("Content-Length", 0))
             check(n > 0)
-            if self.path == "/api/update":
+            if self.path == "/api/semantic":
+                check(n <= 4 * 1024**2, "检索范围过大")
+                req = json.loads(self.rfile.read(n))
+                check(isinstance(req, dict))
+                query, ids = req.get("q"), req.get("ids")
+                check(isinstance(query, str) and 0 < len(query.strip()) <= 120)
+                check(isinstance(ids, list) and all(isinstance(k, str) for k in ids))
+                with lock:
+                    rows = view["items"]
+                    check(all(k in allrows for k in ids), "清单已更新，请刷新页面。")
+                result = search_engine.search(DATA, rows, query.strip(), ids)
+                with lock:
+                    if view["items"] is not rows:
+                        result = dict(state="building", done=0, total=0, hits=[])
+            elif self.path == "/api/update":
                 check(
                     n <= 80 * 1024**2,
                     "备份过大，请关闭服务后用 python server.py --restore 文件名 导入",
@@ -943,6 +962,7 @@ def serve(open_browser):
             scheduler_exit.set()
             timer.join()
             stop.set()
+            search_engine.close()
             browser_session.shutdown()
             if job_thread is not None:
                 job_thread.join()

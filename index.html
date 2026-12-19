@@ -91,10 +91,14 @@
           <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
             <circle cx="10" cy="10" r="7"/><path d="M15 15L22 22"/>
           </svg>
-          <input id="q" type="search" aria-label="查收藏夹" placeholder="查标题、作者、字幕、章节或书签" maxlength="150" autocomplete="off">
+          <input id="q" type="search" aria-label="查收藏夹" placeholder="查标题、作者、字幕、章节或书签" maxlength="150" autocomplete="off" spellcheck="false">
           <kbd>/</kbd>
         </div>
         <div id="fields" role="group" aria-label="搜索范围"></div>
+        <div id="semanticOptions" hidden>
+          <label>作者<input id="authorFilter" type="search" maxlength="160" placeholder="输入昵称（选填）" autocomplete="off" spellcheck="false"></label>
+          <span class="hint">在本机查找相关字幕、章节、正文和标题，最多显示 30 条。</span>
+        </div>
       </section>
       <div class="bar">
         <div id="nfound" role="status"></div>
