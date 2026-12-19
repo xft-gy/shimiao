@@ -11,6 +11,9 @@ function clock(t) {
   return at(ms / 1000) + (ms % 1000 ? '.' + String(ms % 1000).padStart(3, '0').replace(/0+$/, '') : '');
 }
 
+// 导入的时间可能精细到毫秒以下。链接中的数字只用于比对，展示使用本机原值。
+const clipTime = t => Math.round(t * 1000) / 1000 === t ? clock(t) : t + ' 秒';
+
 function seconds(input) {
   const t = input.trim();
   return /^\d+(?::[0-5]?\d){0,2}(?:\.\d{1,3})?$/.test(t)
@@ -838,7 +841,7 @@ $('#actions').onclick = async event => {
   notify(`已更新 ${ids.length} 条本机记录`);
 };
 
-function jump(start, end) {
+function jump(start, end, play = true) {
   const v = $('#movie');
   if (!v || start == null) return;
   stopAt = end;
@@ -846,6 +849,7 @@ function jump(start, end) {
     if (!v.isConnected) return;
     if (start >= v.duration) return notify('片段时间超过视频长度，请核对原片。');
     v.currentTime = start;
+    if (!play) return;
     v.play().catch(() => {});
     v.scrollIntoView({block: 'nearest'});
   };
@@ -857,7 +861,8 @@ function markForm(m = null, cue = null, target = active) {
   const v = target === active ? $('#movie') : null;
   if (v && !m && clip.start == null && v.readyState < 1) return notify('正在读取视频，请稍候');
   const pos = v?.currentTime || 0;
-  const useClip = target === active && clip.start != null && (!v || (pos >= clip.start - .5 && pos <= clip.end + .65));
+  const useClip = target === active && clip.start != null &&
+    (!v || (clip.linked && v.readyState < 1) || (pos >= clip.start - .5 && pos <= clip.end + .65));
   const range = m || cue || (useClip ? clip : null) || (!v && (target.times[0] || target.chapters[0]));
   let duration = v?.duration || target.duration || 0;
   if (!duration) {
@@ -867,7 +872,7 @@ function markForm(m = null, cue = null, target = active) {
   }
   const start = range?.start ?? Math.max(0, Math.min(pos, duration - .1));
   const end = Math.min(range?.end ?? start + 15, duration);
-  const name = m?.name || cue?.text || (scope === 'semantic' && range?.text) || q.value.trim() || range?.text || '';
+  const name = m?.name || cue?.text || ((scope === 'semantic' || range?.linked) && range?.text) || q.value.trim() || range?.text || '';
   v?.pause();
   pop(m ? '编辑书签' : '夹个书签', `
     <label>下次会拿什么词查它？
@@ -923,16 +928,22 @@ function refreshMarks(changedId) {
   };
 }
 
-function renderCues(list, cues, word = '') {
+function renderCues(list, cues, word = '', selection) {
   list.innerHTML = cues.map((t, i) => {
     if (word && !t.text.toLowerCase().includes(word)) return '';
-    const text = `<b>${at(t.start)}</b>${esc(t.text)}`;
+    const selected = selection && i >= selection.first && i < selection.limit;
+    const text = selected ? `<b>${clipTime(t.start)}</b><mark>${esc(t.text)}</mark>`
+      : `<b>${at(t.start)}</b>${esc(t.text)}`;
     const body = active.local ? `<button class="cueText" data-index="${i}">▶ ${text}</button>`
       : `<span class="cueText">${text}</span>`;
     const mark = !active.local && active.kind === 'video'
       ? `<button data-bookmark="${i}">夹个书签</button>` : '';
     return `<div class="cue">${body}${seekButton(active, t)}${mark}</div>`;
   }).join('') || '没有匹配的字幕。';
+  if (selection && !word) {
+    const row = list.querySelector('mark')?.closest('.cue');
+    if (row) list.scrollTop = row.offsetTop - list.firstElementChild.offsetTop;
+  }
   list.onclick = event => {
     const mark = event.target.closest('[data-bookmark]');
     if (mark) return markForm(null, cues[mark.dataset.bookmark]);
@@ -966,14 +977,69 @@ function mediaControls(d) {
     </div>`;
 }
 
+// 与 semantic.windows 保持一致。不能把两句不相邻的字幕拼成任意区间。
+function subtitleWindow(cues, start, end) {
+  for (let i = 0; i < cues.length && cues[i].start <= start;) {
+    const cue = cues[i];
+    let j = i + 1, length = [...cue.text].length, latest = cue.end;
+    while (j < cues.length && j - i < 16 && length < 62) {
+      const next = cues[j], size = [...next.text].length;
+      if (next.start - cues[j - 1].end > 4 || next.start - cue.start > 16 || size > 90) break;
+      length += size;
+      latest = Math.max(latest, next.end);
+      j++;
+    }
+    if (cue.start === start && latest === end) return {first: i, limit: j};
+    if (j === cues.length) break;
+    i = cues[j].start - cues[j - 1].end > 4 ? j : i + Math.ceil((j - i) / 2);
+  }
+}
+
+function linkedClip(d, code, start, end) {
+  if (!code) return {linked: true};
+  if (!(0 <= start && start < end && end <= 1e8)) return {linked: true, missing: true};
+  const subtitles = code === 's';
+  const cues = subtitles ? d.times : d.chapters;
+  const index = cues.findIndex(t => t.start === start && t.end === end);
+  const match = index >= 0 ? {first: index, limit: index + 1}
+    : subtitles && subtitleWindow(cues, start, end);
+  if (!match) return {linked: true, missing: true};
+  const rows = cues.slice(match.first, match.limit);
+  const text = rows.map(row => row.text).join(' ');
+  return {
+    linked: true, ...match, label: subtitles ? '字幕' : '章节', context: rows.length > 1,
+    start: rows[0].start, end: Math.max(...rows.map(row => row.end)), text, excerpt: text
+  };
+}
+
+function openClipLink() {
+  const linked = dlog.open && dlog.hasAttribute('data-linked');
+  const editing = dlog.open && $('#tip').textContent === '未保存';
+  if (!location.hash.startsWith('#clip/')) {
+    if (linked && !editing && !form.open) dlog.close();
+    return;
+  }
+  if (form.open) return showError(new Error('请先完成或关闭当前操作，再打开片段链接。'));
+  if (editing) return notify('请先保存整理，再打开片段链接。');
+  const parts = /^#clip\/(\d{8,22})(?:\/([sc])\/(\d+(?:\.\d+)?)\/(\d+(?:\.\d+)?))?$/.exec(location.hash);
+  const d = parts && files[parts[1]];
+  if (!d) {
+    if (linked) dlog.close();
+    return notify(parts ? '在本机收藏中找不到这条作品。' : '片段链接无效，请核对作品编号和起止时间。');
+  }
+  $('#toast').hidden = true;
+  detail(d, linkedClip(d, parts[2], Number(parts[3]), Number(parts[4])));
+}
+
 function detail(d, h) {
   active = d;
   clip = h;
   stopAt = null;
   const m = d.meta;
   const canMark = d.kind === 'video' && (d.local || d.times.length || d.chapters.length);
-  const untimed = scope === 'semantic' && h.start == null;
+  const untimed = (scope === 'semantic' || h.linked) && h.start == null;
   const canMarkHere = canMark && (!untimed || d.local);
+  const timeLabel = h.linked ? clipTime : at;
   const labels = {pin: ['稍后看', '移出稍后看'], seen: ['标为已看完', '标为未看'], archive: ['归档', '移出归档']};
   const url = !d.demo && d.url && workUrl(d.url);
   const source = d.demo ? '虚构演示' : [d.live && '抖音同步', d.imported && '本地导入'].filter(Boolean).join('、') || '历史同步';
@@ -984,10 +1050,11 @@ function detail(d, h) {
       <button class="x" id="close" aria-label="关闭">×</button>
     </div>
     <h2>${esc(d.title.slice(0, 170))}</h2><span class="hint">${esc(lead)}</span>
+    ${h.missing ? '<p class="msg" role="status">链接中的时间与本机字幕或章节不符，请重新查找。</p>' : ''}
     <p class="msg" id="indexRefresh" role="status" hidden>这条作品的索引已更新，重新打开详情即可查看。</p>
     ${d.local ? `<video id="movie" controls preload="metadata" playsinline src="/video/${esc(d.id)}"></video>` : ''}
     ${h.excerpt ? `<div class="box" data-match="${esc(h.mark)}">
-      ${h.start != null ? `<div class="row matchTime"><b>${at(h.start)} – ${at(h.end)}　${esc(hitLabel(h))}</b>${seekButton(d, h)}</div>` : ''}
+      ${h.start != null ? `<div class="row matchTime"><b>${timeLabel(h.start)} – ${timeLabel(h.end)}　${esc(hitLabel(h))}</b>${seekButton(d, h)}</div>` : ''}
       ${untimed ? `<b>${esc(hitLabel(h))}</b><br>` : ''}
       ${h.context ? '<div class="hint">这里合并了几句相邻的字幕，夹书签时可以调整起止时间。</div>' : ''}
       ${highlight(h.excerpt)}</div>` : ''}
@@ -1019,6 +1086,7 @@ function detail(d, h) {
     </div>`;
   if (!playerBusy && $('#player').dataset.id !== d.id) $('#player').hidden = true;
   dlog.append($('#player'));
+  dlog.toggleAttribute('data-linked', !!h.linked);
   if (!dlog.open) dlog.showModal();
   dlog.scrollTop = 0;
   $('#close').onclick = () => dlog.close();
@@ -1051,16 +1119,23 @@ function detail(d, h) {
       }
     };
     v.onerror = () => notify('当前浏览器无法播放此视频，请检查 MP4 编码。');
-    if (h.start != null) jump(h.start, h.end);
+    if (h.start != null) jump(h.start, h.end, !h.linked);
   }
   if ($('#inside')) {
-    const tlist = () => renderCues($('#segments'), d.times, $('#inside').value.toLowerCase().trim());
+    const selection = h.linked && h.label === '字幕' ? h : null;
+    const tlist = () => renderCues($('#segments'), d.times, $('#inside').value.toLowerCase().trim(), selection);
     $('#inside').oninput = tlist;
-    $('#timeDetail').ontoggle = () => {
-      if ($('#timeDetail')?.open) tlist();
+    const section = $('#timeDetail');
+    section.ontoggle = () => {
+      if (section.isConnected && section.open) tlist();
     };
+    if (selection) section.open = true;
   }
-  if ($('#chapters')) renderCues($('#chapters'), d.chapters);
+  if ($('#chapters')) {
+    const selection = h.linked && h.label === '章节' ? h : null;
+    if (selection) $('#chapterDetail').open = true;
+    renderCues($('#chapters'), d.chapters, '', selection);
+  }
   if ($('#asr')) $('#asr').onclick = () => askAsr([d.id]);
   function pair(btn, field, type) {
     if (!$(btn)) return;
@@ -1090,6 +1165,9 @@ function detail(d, h) {
 
 dlog.onclose = () => {
   if (dlog.open) return;
+  if (dlog.hasAttribute('data-linked') && location.hash.startsWith('#clip/')) {
+    history.replaceState(history.state, '', location.href.split('#')[0]);
+  }
   $('#movie')?.pause();
   if (dlog.contains($('#toast'))) document.body.append($('#toast'));
   document.body.append($('#player'));
@@ -1399,7 +1477,10 @@ $('#results').onclick = event => {
   detail(row.d, row.hit);
 };
 
-load().catch(error => {
+load().then(() => {
+  window.addEventListener('hashchange', openClipLink);
+  openClipLink();
+}).catch(error => {
   $('#loading').textContent = errorMessage(error);
   for (const id of ['add', 'auto', 'sync', 'new', 'export', 'help']) $('#' + id).disabled = true;
 });

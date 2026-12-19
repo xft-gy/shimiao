@@ -19,6 +19,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import agent_search
 import audio_index
 import browser_session
 import catalog
@@ -723,7 +724,7 @@ class Handler(BaseHTTPRequestHandler):
                 }[name.split(".")[-1]]
                 return self.send((HERE / name).read_bytes(), mime + "; charset=utf-8")
             if path == "/health":
-                return self.send({"app": "shimiao-community-v1"})
+                return self.send({"app": "shimiao-community-v1", "skill": 1})
             if path.startswith("/api/"):
                 if self.headers.get("X-Shimiao") != "1":
                     return self.send({}, status=403)
@@ -833,7 +834,20 @@ class Handler(BaseHTTPRequestHandler):
         try:
             n = int(self.headers.get("Content-Length", 0))
             check(n > 0)
-            if self.path == "/api/semantic":
+            if self.path == "/api/skill":
+                check(n <= 8192)
+                req = json.loads(self.rfile.read(n))
+                with lock:
+                    rows = view["items"]
+                    meta = shelf["state"]["by"]
+                result = agent_search.handle(
+                    req, rows, meta,
+                    lambda q, ids: search_engine.search(DATA, rows, q, ids),
+                )
+                with lock:
+                    if view["items"] is not rows:
+                        result = dict(state="building", hits=[])
+            elif self.path == "/api/semantic":
                 check(n <= 4 * 1024**2, "检索范围过大")
                 req = json.loads(self.rfile.read(n))
                 check(isinstance(req, dict))

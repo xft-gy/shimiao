@@ -1,0 +1,4 @@
+interface:
+  display_name: "拾秒 · 查收藏夹"
+  short_description: "按大意查自己的抖音收藏，找回带时间的片段并核对上下文"
+  default_prompt: "用 $shimiao 查一查我收藏里讲逆光拍照的那一段，给我时间和能点开的出处。"

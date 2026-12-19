@@ -25,3 +25,4 @@ models/
 *.onnx
 shelf.json
 .shimiao.lock
+skills/shimiao/port.txt

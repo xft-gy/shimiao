@@ -2,9 +2,9 @@
 
 **你收藏了半小时的教程，下次想看的可能只有十四秒。**
 
-拾秒是一个用 AI 辅助开发的本机收藏夹。同步抖音收藏后，记得原话可以查关键词，只记得大概可以「按意思查」。点「回抖音」在原视频里定位。给片段起个自己记得住的名字，下次直接点书签。**原视频定位无需本机 MP4。**
+拾秒是一个用 AI 辅助开发的本机收藏夹。同步抖音收藏后，记得原话可以查关键词，只记得大概可以「按意思查」。点「回抖音」在原视频里定位。给片段起个自己记得住的名字，下次直接点书签。**原视频定位无需本机 MP4。** 也可以在 [Codex 或 DeepSeek Harness 里查自己的收藏](#agent)。
 
-[下载单文件试用版](https://github.com/xft-gy/shimiao/releases/download/v0.4.0/shimiao-demo.html) · [下载完整项目](https://github.com/xft-gy/shimiao/releases/download/v0.4.0/shimiao-v0.4.0.zip) · [查看版本](https://github.com/xft-gy/shimiao/releases)
+[下载单文件试用版](https://github.com/xft-gy/shimiao/releases/download/v0.5.0/shimiao-demo.html) · [下载完整项目](https://github.com/xft-gy/shimiao/releases/download/v0.5.0/shimiao-v0.5.0.zip) · [查看版本](https://github.com/xft-gy/shimiao/releases)
 
 ## 忘了原话，怎么按意思查
 
@@ -17,6 +17,32 @@
 **结果是可能相关的候选。** 搜索范围跟随当前文件夹、作者和筛选条件，每条作品显示一处，最多 30 条。标题、章节摘要和字幕会分开标注。没有时间信息的标题和正文不会提供跳转秒数。查原话用「视频内容」，查自己起的名字用「备注与书签」。
 
 模型采用 [BGE 中文小模型](https://huggingface.co/BAAI/bge-small-zh-v1.5) 的 [ONNX 量化版](https://huggingface.co/Xenova/bge-small-zh-v1.5/tree/75c43b069aac4d136ba6bc1122f995fedcfd2781)。拾秒在本机结合语义相似度、原文重合程度和常见中英文术语排序，可能漏掉或排错。语义检索不把搜索词或收藏发给外部模型。资料库里的 `bge-v1.sqlite3` 只缓存文本摘要值与向量，请像保护收藏一样保护它。退出后可以删除这个缓存，下次会重新建立。JSON 备份不包含缓存和模型。
+
+<a id="agent"></a>
+
+## 让智能体查收藏 · 拾秒 Skill
+
+在本机运行 0.5.0 或更新的完整版，准备好「按意思查」并导入或同步自己的收藏。另开终端，在解压后的项目目录运行一次安装命令。安装只复制技能和端口设置，无需为此安装语音模型。
+
+```sh
+python3 -B install_skill.py
+```
+
+Windows 可用 `python -B install_skill.py`。非默认端口请加 `--port` 和本机服务的端口号，默认 18357。技能安装到 `~/.agents/skills/shimiao`，供 [Codex](https://developers.openai.com/codex/skills/) 和 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/skill/skill-filesystem/README.zh.md) 共同发现。不会改动智能体的模型配置。遇到不同版本的同名技能，安装器会停止，请先检查并备份。移除时只需将该技能目录移出发现路径。
+
+在能运行本机 Python、可访问本机回环地址的智能体中新开会话，试着这样问。
+
+> 用拾秒查查我的抖音收藏，逆光拍人怎么让脸亮一点？挑一段讲具体操作的，告诉我怎么做，附上能点回去的时间。
+
+智能体可以读候选摘录，再核对某一段前后的字幕。点击回答中的本机链接会打开拾秒详情，高亮对应原文。链接不会自动播放、访问原站或保存书签。只有标题和正文时，链接只能打开作品。若要回原站，请在详情中点「回抖音」。本机链接只适用于运行该资料库的电脑。
+
+**隐私与范围。** 在拾秒界面直接查大意时，模型在本机运行。用 Skill 查询时，智能体可读到用户问题、选出的摘录、片段位置和包含作品编号的链接，这些信息可能进入智能体使用的模型服务。请按自己的隐私要求选择是否调用。脚本不发送整份收藏清单、登录资料或私密备注，也不会改动收藏。默认取 8 条候选，不含演示和归档记录。每次最多 10 条，可在前 30 条里翻页。
+
+排查连接时，可以在已安装技能的目录中直接运行命令。保持拾秒服务运行。脚本仅使用 Python 标准库，访问配置的本机端口，不接受外部服务器地址。设置 `SHIMIAO_PORT` 会临时覆盖安装时保存的端口。
+
+```sh
+python3 -B scripts/search.py --kind timed --limit 3 "逆光拍照"
+```
 
 ## 想让拾秒自动整理
 
