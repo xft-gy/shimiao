@@ -16,6 +16,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 _HOME = "https://www.douyin.com/user/self?showTab=favorite_collection"
+_COLLECTION_PATH = "/aweme/v1/web/aweme/listcollection"
 _LIMIT = 3500
 _INCOMPLETE = "收藏列表不完整或页面格式已变化，请稍后重试。"
 _LOGIN = "未能读取收藏，请在打开的抖音窗口中完成登录或验证，进入我的收藏。"
@@ -169,7 +170,11 @@ def _official(url: str, path: str) -> bool:
     parts = urlsplit(url)
     return (
         parts.scheme == "https"
-        and parts.netloc in ("www.douyin.com", "douyin.com")
+        and (
+            parts.netloc in ("www.douyin.com", "douyin.com")
+            # Only the collection response can come from this additional host.
+            or (path == _COLLECTION_PATH and parts.netloc == "www-hj.douyin.com")
+        )
         and parts.path.rstrip("/") == path
     )
 
@@ -216,7 +221,7 @@ def _read(
     pending = deque()
 
     def observe(request):
-        if _official(request.url, "/aweme/v1/web/aweme/listcollection") and _official(
+        if _official(request.url, _COLLECTION_PATH) and _official(
             page.url, "/user/self"
         ):
             pending.append(request)

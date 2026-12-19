@@ -201,6 +201,28 @@ class BrowserTests(unittest.TestCase):
                 context.close.assert_called_once()
                 self.assertEqual(list(data.iterdir()), [data / "douyin-profile"])
 
+    def test_collection_on_alternate_host_does_not_expand_navigation(self):
+        host = "www-hj.douyin.com"
+        path = douyin._COLLECTION_PATH
+        page = FakePage(
+            request(batch([row(7)]), host=host + ".invalid"),
+            request(batch([row(8)]), host="other.douyin.com"),
+            request(batch([row(1)], 1), host=host),
+            request(batch([row(2)]), cursor=10),
+        )
+        result = self.run_fake(page)
+        self.assertEqual([r["id"] for r in result["items"]], ["10000001", "10000002"])
+        self.assertFalse(
+            douyin._official("https://" + host + "/user/self", "/user/self")
+        )
+        for url in (
+            "http://" + host + path,
+            "https://" + host + ":8181" + path,
+            "https://" + host + path + "_old",
+            "https://www.douyin.com@" + host + path,
+        ):
+            self.assertFalse(douyin._official(url, path))
+
     def test_login_deduplication_and_explicit_end(self):
         page = FakePage(
             request(batch([row(9)]), host="www.douyin.com.invalid"),

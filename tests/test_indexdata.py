@@ -87,6 +87,27 @@ class WebTextTests(unittest.TestCase):
         )
         self.assertEqual(data, {"times": [CUE], "indexSource": "captions"})
 
+    def test_read_only_inline_srt_when_no_media_is_allowed(self):
+        sub = "1\r00:00:01,000 --> 00:00:03,000\r第一句\r"
+        for entry in (
+            {"video": {"subtitle_srt": sub}},
+            {"subtitle_infos": [{"srt": sub, "url": LINK}]},
+        ):
+            raw = dict(entry, video_control={"allow_download": False})
+            self.assertEqual(
+                catalog.web_text(raw, 4), {"times": [CUE], "indexSource": "captions"}
+            )
+        self.assertEqual(catalog.web_text({"desc": sub, "caption": sub}, 4), {})
+
+    def test_comments_and_out_of_bounds_are_not_cues(self):
+        doc = (
+            "WEBVTT\r\rNOTE comment\r00:00.000 --> 00:01.000\rnot a cue\r\r"
+            "999999999:00:01.000 --> 00:03.000\rwrong\r\r"
+            "1\r00:01.000 --> 00:03.000 align:start\r第一句"
+        )
+        self.assertEqual(catalog.parse_sub(doc.encode()), [CUE])
+        self.assertEqual(catalog.web_text({"subtitle_vtt": doc}, 5)["times"], [CUE])
+
     def test_invalid_data_does_not_create_zero_second_cues(self):
         bad = [None, {}, True, "NaN", -1, float("inf")]
         raw = {

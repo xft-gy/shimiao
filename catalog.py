@@ -68,23 +68,35 @@ def duration(path: Path):
 
 
 def parse_sub(data):
-    stamp = r"(?:(?:\d+):)?\d{1,2}:\d{2}[,.]\d{1,3}"
-    pattern = re.compile("(" + stamp + r")\s*-->\s*(" + stamp + r")[^\n]*\n(.+)", re.S)
+    stamp = r"(?:(?:[0-9]{1,6}):)?[0-9]{1,2}:[0-9]{2}[,.][0-9]{1,3}"
+    pattern = re.compile(rf"^({stamp})[ \t]*-->[ \t]*({stamp})(?:[ \t].*)?$")
 
     def sec(raw):
+        parts = raw.replace(",", ".").split(":")
+        if float(parts[-1]) >= 60 or (len(parts) == 3 and int(parts[-2]) >= 60):
+            return None
         value = 0
-        for group in raw.replace(",", ".").split(":"):
+        for group in parts:
             value = 60 * value + float(group)
-        return number(value)
+        return _seconds(value)
 
+    value = data.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
     rows = []
-    for part in re.split(r"\n[ \t]*\n", data.decode("utf-8-sig").replace("\r", "")):
-        match = pattern.search(part)
-        if match:
-            a, b = map(sec, match.group(1, 2))
-            body = text(re.sub("<[^>]+>", "", match[3]), 1500)
-            if b > a and body:
-                rows.append(dict(start=a, end=b, text=body))
+    for part in re.split(r"\n[ \t]*\n", value):
+        lines = part.strip().splitlines()
+        if not lines or re.match(r"^(NOTE|STYLE|REGION)(?:\s|$)", lines[0]):
+            continue
+        # VTT may include a cue identifier, SRT a sequence number.
+        for i, line in enumerate(lines[:2]):
+            match = pattern.fullmatch(line.strip())
+            if match:
+                a, b = map(sec, match.group(1, 2))
+                body = text(re.sub("<[^>]+>", "", "\n".join(lines[i + 1 :])), 1500)
+                if a is not None and b is not None and b > a and body:
+                    rows.append(dict(start=a, end=b, text=body))
+                break
+            if "-->" in line:
+                break
     check(rows, "未读到字幕，请使用 UTF-8 编码的 SRT 或 VTT 文件")
     return sorted(rows, key=lambda x: x["start"])
 
@@ -164,18 +176,23 @@ def _captions(video, duration):
     tracks = video.get("subtitle_infos")
     if not isinstance(tracks, list):
         tracks = []
-    for track in [*tracks, {"vtt": video.get("subtitle_vtt")}]:
+    for track in [
+        *tracks,
+        {"vtt": video.get("subtitle_vtt"), "srt": video.get("subtitle_srt")},
+    ]:
         if not isinstance(track, dict):
             continue
         cues = valid_times(track.get("cues"), native=True, duration=duration)
         if cues:
             return cues
-        for key in ("vtt", "inline_vtt", "content"):
+        for key in ("vtt", "inline_vtt", "content", "srt", "inline_srt"):
             content = track.get(key)
             if not isinstance(content, str) or len(content) > 8_000_000:
                 continue
             content = content.lstrip("\ufeff \r\n\t")
-            if not content.startswith("WEBVTT") or "-->" not in content:
+            if "-->" not in content:
+                continue
+            if key not in ("srt", "inline_srt") and not content.startswith("WEBVTT"):
                 continue
             try:
                 cues = valid_times(parse_sub(content.encode("utf8")), duration=duration)
@@ -193,7 +210,7 @@ def web_text(raw: dict, duration: float) -> dict:
     chapters = _chapters(raw, duration)
     if chapters:
         result["chapters"] = chapters
-    times = _captions(raw.get("video"), duration)
+    times = _captions(raw.get("video"), duration) or _captions(raw, duration)
     if times:
         result.update(times=times, indexSource="captions")
     return result
